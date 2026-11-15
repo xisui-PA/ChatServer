@@ -19,9 +19,25 @@
     }
   },
   "definitions": {
+    "videoFrameRate": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991,
+      "default": 4,
+      "description": "Maximum sampled video frames per minute for this model. Short clips receive at least one frame when the input budget allows; longer clips may use fewer samples to fit the remaining budget. Applies to initial attachments and read_video."
+    },
+    "modelReplier": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model"],
+      "properties": {
+        "model": { "$ref": "#/definitions/modelReference" },
+        "maxVideoFramesPerMinute": { "$ref": "#/definitions/videoFrameRate" }
+      }
+    },
     "localToolName": {
       "type": "string",
-      "enum": ["web_search", "read_url", "calculate", "current_time", "read_image"]
+      "enum": ["web_search", "read_url", "calculate", "current_time", "read_image", "read_video"]
     },
     "apiToolType": {
       "type": "string",
@@ -91,7 +107,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "model"],
-      "description": "Optional speech-to-text settings. Omit the entire object to ignore voice input.",
+      "description": "Optional speech-to-text settings shared by voice input and video transcription. Omit the object to ignore voice input and disable video STT; video frames remain supported.",
       "properties": {
         "type": { "const": "model" },
         "model": {
@@ -101,7 +117,7 @@
         "audioConversionCmd": {
           "type": "string",
           "pattern": "^(?=[\\s\\S]*\\{input\\})(?=[\\s\\S]*\\{output\\})[\\s\\S]+$",
-          "description": "Optional shell command converting {input} to {output} as WAV. Runs in an isolated temporary directory; converter must be installed on the ChatServer machine. Without it, original audio is uploaded.",
+          "description": "Optional shell command converting {input} to {output} as WAV for voice recordings and extracted video audio chunks. Runs in an isolated temporary directory; converter must be installed on the ChatServer machine. Without it, voice audio is uploaded as received and video chunks use extracted 16 kHz mono WAV.",
           "examples": ["ffmpeg -nostdin -y -i {input} -ar 16000 -ac 1 -c:a pcm_s16le {output}"]
         }
       }
@@ -119,7 +135,10 @@
           "description": "Registered transport. WeChat is the built-in implementation."
         },
         "replier": {
-          "$ref": "#/definitions/modelReference"
+          "oneOf": [
+            { "$ref": "#/definitions/modelReference" },
+            { "$ref": "#/definitions/modelReplier" }
+          ]
         },
         "memoryTokenLimit": {
           "type": "integer",
@@ -143,13 +162,14 @@
         },
         "localTools": {
           "type": "array",
-          "description": "Application-managed tools, selected by name strings or objects containing only type. Omit to enable all built-ins; [] disables local tools. read_image enables conversation image caching and lookup for replies and model filters. Duplicate types are deduplicated.",
+          "description": "Application-managed tools, selected by name strings or objects containing only type. Omit to enable all built-ins; [] disables local tools. read_image and read_video enable conversation image/frame caching and visual lookup for replies and model filters. Duplicate types are deduplicated.",
           "default": [
             "web_search",
             "read_url",
             "calculate",
             "current_time",
-            "read_image"
+            "read_image",
+            "read_video"
           ],
           "items": {
             "oneOf": [
@@ -339,6 +359,7 @@
         "model": {
           "$ref": "#/definitions/modelReference"
         },
+        "maxVideoFramesPerMinute": { "$ref": "#/definitions/videoFrameRate" },
         "options": {
           "type": "object",
           "additionalProperties": false,

@@ -1,5 +1,5 @@
 import { randomInt } from 'node:crypto';
-import { MAX_AUDIO_BYTES, MAX_VOICE_PADDING_MS, MIN_VOICE_PADDING_MS } from '../limit';
+import { MAX_MEDIA_BYTES, MAX_VOICE_PADDING_MS, MIN_VOICE_PADDING_MS } from '../limit';
 import { AudioFile } from '../messagers/interface';
 import { SpeechModel } from './speech-client';
 
@@ -7,7 +7,7 @@ import { SpeechModel } from './speech-client';
 export function padVoiceAudio(audio: AudioFile): AudioFile {
   const wav = Buffer.from(audio.data);
   const invalid = () => new Error('TTS must return a valid, uncompressed PCM or float WAV file for voice padding.');
-  if (wav.length < 44 || wav.length > MAX_AUDIO_BYTES || wav.toString('ascii', 0, 4) !== 'RIFF' ||
+  if (wav.length < 44 || wav.length > MAX_MEDIA_BYTES || wav.toString('ascii', 0, 4) !== 'RIFF' ||
     wav.toString('ascii', 8, 12) !== 'WAVE') {
     throw invalid();
   }
@@ -58,7 +58,7 @@ export function padVoiceAudio(audio: AudioFile): AudioFile {
   const dataSize = leadingBytes + samples.length + trailingBytes;
   const formatSize = format.length + format.length % 2;
   const totalSize = 12 + 8 + formatSize + 8 + dataSize + dataSize % 2;
-  if (totalSize > MAX_AUDIO_BYTES) {
+  if (totalSize > MAX_MEDIA_BYTES) {
     throw new Error('Padded speech exceeds the audio size limit.');
   }
   const output = Buffer.alloc(totalSize);

@@ -9,7 +9,7 @@ import { ToolRunner } from '../tools/runner';
 import { assertInputBudget, boundedText, modelInputTokens } from './input-budget';
 import { withModelRetries } from './retry';
 import { AudioFile, ImageFile } from '../messagers/interface';
-import { createTranscription, TranscriptionModel } from './transcriptions-client';
+import { createTranscription, createTranscriptionResult, TranscriptionModel, TranscriptionResult } from './transcriptions-client';
 import { createSpeech, SpeechModel } from './speech-client';
 import { generatedImages, ImageGenerationPolicy } from './image-generation';
 import { isObject, isRecord, isString } from '../type-guards';
@@ -58,6 +58,13 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
 
   public transcribe(audio: AudioFile, signal?: AbortSignal): Promise<string> {
     return withModelRetries(() => createTranscription({
+      baseUrl: this.baseUrl, model: this.modelId, apiKey: this.apiKey,
+      audio, timeoutMs: this.timeoutMs, signal
+    }), signal);
+  }
+
+  public transcribeDetailed(audio: AudioFile, signal?: AbortSignal): Promise<TranscriptionResult> {
+    return withModelRetries(() => createTranscriptionResult({
       baseUrl: this.baseUrl, model: this.modelId, apiKey: this.apiKey,
       audio, timeoutMs: this.timeoutMs, signal
     }), signal);
@@ -264,8 +271,14 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
           throw new Error('Model returned a malformed or duplicate function call.');
         }
         callIds.add(call.call_id);
+        const resultTokenBudget = Math.max(0, MODEL_INPUT_TOKENS - modelInputTokens([
+          ...history, ...turn, ...(imageParts.length > 0 ? [{ role: 'user', content: imageParts }] : []),
+          { type: 'function_call_output', call_id: call.call_id, output: '' }
+        ], instructions, definitions));
         const toolOutput = usedCalls < MAX_MODEL_TOOL_CALLS
-          ? await runner.execute(call.name, call.arguments, signal)
+          ? await runner.execute(call.name, call.arguments, signal, {
+            resultTokenBudget, imageTokenBudget: Math.max(0, resultTokenBudget - TOOL_RESULT_TOKENS)
+          })
           : { output: JSON.stringify({ ok: false, error: 'Tool budget exhausted; answer using existing results.' }), images: [] };
         usedCalls += 1;
         const content: Record<string, unknown>[] = [];
@@ -273,7 +286,8 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
           content.push({ type: 'input_text', text: JSON.stringify({
             imageId: image.id, messageId: image.messageId, senderId: image.senderId,
             senderName: image.senderName, timestamp: image.timestamp,
-            origin: image.origin, deliveryStatus: image.deliveryStatus
+            origin: image.origin, deliveryStatus: image.deliveryStatus,
+            videoId: image.videoId, videoTimestampSeconds: image.videoTimestampSeconds
           }) });
           content.push({ type: 'input_image', image_url: image.dataUrl, detail: 'auto' });
         }

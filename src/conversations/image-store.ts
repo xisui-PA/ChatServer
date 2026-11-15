@@ -18,6 +18,9 @@ export interface CachedImageReference {
   senderName?: string;
   timestamp: string;
   expiresAt: string;
+  /** Source video and sampling position, present only for extracted frames. */
+  videoId?: string;
+  videoTimestampSeconds?: number;
   /** Omitted for received images; generated artifacts are never attributed to a user. */
   origin?: 'generated';
   /** A failed send is unconfirmed and may still have reached the remote chat. */
@@ -54,6 +57,7 @@ function imageReference(image: CachedImage): CachedImageReference {
   return {
     id: image.id, messageId: image.messageId, senderId: image.senderId,
     senderName: image.senderName, timestamp: image.timestamp, expiresAt: image.expiresAt,
+    ...(image.videoId === undefined ? {} : { videoId: image.videoId, videoTimestampSeconds: image.videoTimestampSeconds }),
     ...(image.origin === 'generated' ? { origin: image.origin, deliveryStatus: image.deliveryStatus } : {})
   };
 }
@@ -111,7 +115,8 @@ export class ConversationImageStore {
           id: image.id, messageId: source.id, senderId: boundedText(source.senderId, CONVERSATION_ID_TOKENS),
           senderName: source.senderName ? boundedText(source.senderName, SENDER_NAME_TOKENS) : undefined,
           timestamp: new Date(timestamp).toISOString(),
-          expiresAt: new Date(timestamp + MEMORY_RETENTION_MS).toISOString(), dataUrl: validateDataUrl(dataUrl)
+          expiresAt: new Date(timestamp + MEMORY_RETENTION_MS).toISOString(), dataUrl: validateDataUrl(dataUrl),
+          ...(image.videoId === undefined ? {} : { videoId: image.videoId, videoTimestampSeconds: image.videoTimestampSeconds })
         };
         await this.write(filePath, images);
       })
@@ -191,6 +196,9 @@ export class ConversationImageStore {
           !isString(image.senderId) || !isString(image.timestamp) ||
           !Number.isFinite(Date.parse(image.timestamp)) || !isString(image.dataUrl) ||
           (image.senderName !== undefined && !isString(image.senderName)) ||
+          (image.videoId !== undefined && (!isString(image.videoId) || !image.videoId || image.videoId.length > MAX_MEMORY_ID_CHARS ||
+            typeof image.videoTimestampSeconds !== 'number' || !Number.isFinite(image.videoTimestampSeconds) || image.videoTimestampSeconds < 0)) ||
+          (image.videoId === undefined && image.videoTimestampSeconds !== undefined) ||
           (image.origin !== undefined && image.origin !== 'generated') ||
           (image.origin === 'generated'
             ? !['pending', 'sent', 'failed'].includes(image.deliveryStatus ?? '')

@@ -1,5 +1,5 @@
 import {
-  MAX_AUDIO_BYTES,
+  MAX_MEDIA_BYTES,
   MAX_IMAGE_BYTES,
   MAX_SSE_ERROR_BYTES,
   MAX_SSE_FRAME_CHARS,
@@ -17,7 +17,7 @@ import {
   WECHAT_SEND_CANCEL_TIMEOUT_MS,
   WECHAT_SEND_TIMEOUT_MS
 } from '../limit';
-import { AudioFile, AudioLoadResult, ImageLoadResult, IncomingMessage, MessageHandler, MessagerAdapter, MessagerStatus, OutgoingMessage } from './interface';
+import { AudioFile, AudioLoadResult, ImageLoadResult, IncomingMessage, IncomingVideo, MessageHandler, MessagerAdapter, MessagerStatus, OutgoingMessage, VideoLoadResult, VideoSource } from './interface';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ImageUnavailableError, imageDataUrl } from './images';
@@ -154,7 +154,8 @@ function trimmedName(value: unknown): string | undefined {
 
 /** Never pass raw image/voice message content to models as the message body. */
 function messageText(message: NativeMessage): string {
-  return message.type === 3 ? '[Image]' : message.type === 34 ? '[Voice]' : message.body ?? '';
+  return message.type === 3 ? '[Image]' : message.type === 34 ? '[Voice]' :
+    message.type === 43 ? '[Video]' : message.body ?? '';
 }
 
 /** Resolves a message time; a null or unparsable value cannot be ordered against the cutoff. */
@@ -275,8 +276,8 @@ function parseMediaAsset(value: unknown, account: string, messageId: string): Me
 }
 
 /** Media copy preference for the best available quality of each supported kind. */
-function variantRank(kind: 'image' | 'voice', asset: MediaAssetInfo): number {
-  const order = kind === 'image' ? IMAGE_VARIANTS : VOICE_VARIANTS;
+function variantRank(kind: 'image' | 'voice' | 'video', asset: MediaAssetInfo): number {
+  const order = kind === 'image' ? IMAGE_VARIANTS : kind === 'voice' ? VOICE_VARIANTS : ['normal'];
   const variant = asset.actualVariant ?? asset.variant;
   const index = order.indexOf(variant);
   return index === -1 ? order.length : index;
@@ -1068,10 +1069,10 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     this.lastEventAt = new Date().toISOString();
   }
 
-  /** Only text, image, and voice messages from a known direction are deliverable. */
+  /** Only supported messages from a known direction are deliverable. */
   private eligible(message: NativeMessage): boolean {
     const supported = (message.type === 1 && (message.body ?? '') !== '') ||
-      message.type === 3 || message.type === 34;
+      message.type === 3 || message.type === 34 || message.type === 43;
     if (!supported) {
       return false;
     }
@@ -1173,6 +1174,11 @@ export class WechatMessagerAdapter implements MessagerAdapter {
         audio: message.type === 34 ? {
           id: `voice:${message.id}`,
           load: (signal?: AbortSignal) => this.loadAudio(message.id, account, username, signal)
+        } : undefined,
+        video: message.type === 43 ? {
+          id: `video:${message.id}`,
+          source: account && username ? { type: 'wechat', accountId: account, username, messageId: message.id } : undefined,
+          load: (signal?: AbortSignal) => this.loadVideo(message.id, account, username, signal)
         } : undefined
       }],
       metadata: {
@@ -1358,7 +1364,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
         return selection;
       }
       this.requireAccount(account, username);
-      const content = await this.mediaContent(origin.path, selection.asset.id, MAX_AUDIO_BYTES, signal);
+      const content = await this.mediaContent(origin.path, selection.asset.id, MAX_MEDIA_BYTES, signal);
       this.requireAccount(account, username);
       const mimeType = (content.contentType ?? selection.asset.contentType ?? '').toLowerCase();
       const format = audioExtension(mimeType);
@@ -1374,11 +1380,47 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     }
   }
 
+  /** Recreates a persisted video reference without bypassing account and login fencing. */
+  public restoreVideo(source: VideoSource): IncomingVideo | undefined {
+    if (source.type !== 'wechat') {
+      return undefined;
+    }
+    return {
+      id: `video:${source.messageId}`, source,
+      load: (signal) => this.loadVideo(source.messageId, source.accountId, source.username, signal)
+    };
+  }
+
+  /** Loads the playback copy, never an original source or a thumbnail. */
+  private async loadVideo(
+    messageId: string, account: string | undefined, username: string | undefined, signal?: AbortSignal
+  ): Promise<VideoLoadResult> {
+    this.requireAccount(account, username);
+    const origin = { account: account as string, path: this.pathFor(account as string) };
+    try {
+      const selection = await this.selectMedia(origin, messageId, 'video', signal);
+      if (selection.status !== 'ready') {
+        return selection;
+      }
+      this.requireAccount(account, username);
+      const content = await this.mediaContent(origin.path, selection.asset.id, MAX_MEDIA_BYTES, signal);
+      this.requireAccount(account, username);
+      return { status: 'ready', video: { data: content.bytes } };
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof MediaUnavailableError ||
+        (error instanceof WechatRequestError && isTerminalMediaStatus(error.status))) {
+        return { status: 'unavailable', reason: error.message };
+      }
+      throw error;
+    }
+  }
+
   /** Lists attachment copies, fetching the best cached one or starting one download. */
   private async selectMedia(
     origin: { account: string; path: string },
     messageId: string,
-    kind: 'image' | 'voice',
+    kind: 'image' | 'voice' | 'video',
     signal?: AbortSignal
   ): Promise<{ status: 'ready'; asset: MediaAssetInfo } | { status: 'pending' } | { status: 'unavailable' }> {
     let assets: MediaAssetInfo[];
@@ -1400,7 +1442,8 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     // Voice exposes `normal` (decoded WAV) and `encoded` (raw SILK) copies. Only the decoded
     // copy can feed STT here, so a raw copy is never selected even when it is already cached.
     const matching = assets.filter((asset) => asset.kind === kind &&
-      (kind !== 'voice' || (asset.actualVariant ?? asset.variant) !== 'encoded'));
+      (kind !== 'voice' || (asset.actualVariant ?? asset.variant) !== 'encoded') &&
+      (kind !== 'video' || (asset.actualVariant ?? asset.variant) === 'normal'));
     const available = matching.filter((asset) => asset.state === 'available')
       .sort((left, right) => variantRank(kind, left) - variantRank(kind, right));
     if (available.length > 0) {
@@ -1448,7 +1491,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     if (audio === undefined) {
       throw new Error('Voice reply requires synthesized audio.');
     }
-    if (!audio.data.byteLength || audio.data.byteLength > MAX_AUDIO_BYTES) {
+    if (!audio.data.byteLength || audio.data.byteLength > MAX_MEDIA_BYTES) {
       throw new Error('Voice reply audio is empty or exceeds the audio size limit.');
     }
     audioExtension(audio.mimeType);

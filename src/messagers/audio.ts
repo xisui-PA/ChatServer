@@ -1,4 +1,4 @@
-import { MAX_AUDIO_BYTES, MAX_ENCODED_AUDIO_BYTES } from '../limit';
+import { MAX_MEDIA_BYTES, MAX_ENCODED_MEDIA_BYTES } from '../limit';
 import { AudioFile } from './interface';
 import { MediaUnavailableError } from './media';
 
@@ -25,11 +25,11 @@ export function audioFile(data: string, format: string, id: string | number): Au
   if (!Object.hasOwn(formats, extension)) {
     throw new MediaUnavailableError(`Unsupported voice format "${format}"; agent-wechat must provide decoded WAV or another supported audio format.`);
   }
-  if (!data || data.length > MAX_ENCODED_AUDIO_BYTES || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
-    throw new MediaUnavailableError(`Voice data must be valid base64 no larger than ${MAX_AUDIO_BYTES / (1024 * 1024)} MiB.`);
+  if (!data || data.length > MAX_ENCODED_MEDIA_BYTES || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
+    throw new MediaUnavailableError(`Voice data must be valid base64 no larger than ${MAX_MEDIA_BYTES / (1024 * 1024)} MiB.`);
   }
   const bytes = Buffer.from(data, 'base64');
-  if (bytes.length > MAX_AUDIO_BYTES || bytes.toString('base64') !== data ||
+  if (bytes.length > MAX_MEDIA_BYTES || bytes.toString('base64') !== data ||
     bytes.subarray(0, 16).toString('ascii').includes('#!SILK')) {
     throw new MediaUnavailableError('Voice data is invalid, oversized, or unconverted SILK.');
   }

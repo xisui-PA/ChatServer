@@ -1,4 +1,4 @@
-import { DEFAULT_DAILY_IMAGE_GEN_LIMIT, DEFAULT_IMAGE_HEIGHT_LIMIT, DEFAULT_IMAGE_WIDTH_LIMIT, MAX_MEMORY_TOKEN_LIMIT, MIN_MEMORY_TOKEN_LIMIT } from './limit';
+import { DEFAULT_DAILY_IMAGE_GEN_LIMIT, DEFAULT_IMAGE_HEIGHT_LIMIT, DEFAULT_IMAGE_WIDTH_LIMIT, MAX_MEMORY_TOKEN_LIMIT, MIN_MEMORY_TOKEN_LIMIT, MAX_VIDEO_FRAMES_PER_MINUTE } from './limit';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import { hasFilter, listFilters } from './filters/registry';
@@ -11,11 +11,16 @@ import { parseImageDimension } from './models/image-generation';
 import { isBoolean, isNumber, isRecord, isString } from './type-guards';
 
 /** Configuration for a registered messager implementation. */
+export interface ModelReplierSpec {
+  model: string;
+  maxVideoFramesPerMinute?: number;
+}
+
 export interface MessagerSpec {
   /** Registered messager name, e.g. `wechat`. */
   name: string;
   /** Reply model reference in <provider>/<model id> format. */
-  replier: string;
+  replier: string | ModelReplierSpec;
   /** Optional identity, tone, and conversational style for the replier. */
   persona?: string;
   /** Per-conversation budget shared by memory notes and confirmed replies. */
@@ -44,6 +49,8 @@ export interface FilterSpec {
   type: string;
   /** Required for type "model": <provider>/<model id>. */
   model?: string;
+  /** Positive integer video sampling limit for this filter model; defaults to 4. */
+  maxVideoFramesPerMinute?: number;
   /** Options passed to the filter factory. */
   options?: Readonly<Record<string, unknown>>;
 }
@@ -180,7 +187,7 @@ function parseSpecFields(value: unknown, where: string): {
     );
   }
 
-  warnUnknownKeys(value, ['type', 'model', 'options'], where);
+  warnUnknownKeys(value, ['type', 'model', 'maxVideoFramesPerMinute', 'options'], where);
 
   if (!isString(value.type) || value.type.trim() === '') {
     throw new ConfigError(`${where}: "type" must be a non-empty string.`);
@@ -206,6 +213,25 @@ function modelReference(value: unknown, where: string): string {
     throw new ConfigError(`${where}: ${(error as Error).message}`);
   }
   return reference;
+}
+
+export function parseVideoFrameRate(value: unknown = MAX_VIDEO_FRAMES_PER_MINUTE, where = 'maxVideoFramesPerMinute'): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new ConfigError(`${where} must be a positive safe integer.`);
+  }
+  return value;
+}
+
+function parseReplier(value: unknown, where: string): string | ModelReplierSpec {
+  if (isString(value)) {
+    return modelReference(value, where);
+  }
+  if (!isRecord(value)) {
+    throw new ConfigError(`${where} must be a model reference or an object with model and optional maxVideoFramesPerMinute.`);
+  }
+  warnUnknownKeys(value, ['model', 'maxVideoFramesPerMinute'], where);
+  return { model: modelReference(value.model, `${where}.model`),
+    maxVideoFramesPerMinute: parseVideoFrameRate(value.maxVideoFramesPerMinute, `${where}.maxVideoFramesPerMinute`) };
 }
 
 /** Parses a numeric image dimension and reports errors against its config field. */
@@ -280,7 +306,7 @@ function parseMessagerSpec(value: unknown, where: string): MessagerSpec {
       throw new ConfigError(`${where}.${(error as Error).message}`);
     }
   }
-  return { name, replier: modelReference(value.replier, `${where}.replier`), persona,
+  return { name, replier: parseReplier(value.replier, `${where}.replier`), persona,
     memoryTokenLimit: memoryTokenLimit as number | undefined, mainAccount, options, localTools, apiTools,
     imageGeneration: value.imageGeneration as boolean | undefined, imageWidthLimit, imageHeightLimit, dailyImageGenLimit };
 }
@@ -295,10 +321,14 @@ function parseFilterSpec(value: unknown, where: string): FilterSpec {
     );
   }
   if (filter.type === 'model') {
-    return { ...filter, model: modelReference(isRecord(value) ? value.model : undefined, `${where}.model`) };
+    return { ...filter, model: modelReference(isRecord(value) ? value.model : undefined, `${where}.model`),
+      maxVideoFramesPerMinute: parseVideoFrameRate(isRecord(value) ? value.maxVideoFramesPerMinute : undefined, `${where}.maxVideoFramesPerMinute`) };
   }
   if (isRecord(value) && value.model !== undefined) {
     throw new ConfigError(`${where}: "model" is only supported for type "model".`);
+  }
+  if (isRecord(value) && value.maxVideoFramesPerMinute !== undefined) {
+    throw new ConfigError(`${where}: maxVideoFramesPerMinute is only supported for model filters.`);
   }
   return filter;
 }

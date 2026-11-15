@@ -4,16 +4,18 @@ import { LocalToolSpec, Tool } from './interface';
 import { ReadUrlTool } from './read-url';
 import { WebSearchTool } from './web-search';
 import { ReadImageTool } from './read-image';
+import { ReadVideoTool } from './read-video';
 import { isRecord, isString } from '../type-guards';
 
-export const DEFAULT_TOOL_NAMES: readonly string[] = ['web_search', 'read_url', 'calculate', 'current_time', 'read_image'];
+export const DEFAULT_TOOL_NAMES: readonly string[] = ['web_search', 'read_url', 'calculate', 'current_time', 'read_image', 'read_video'];
 
 const factories = new Map<string, () => Tool>([
   ['web_search', () => new WebSearchTool()],
   ['read_url', () => new ReadUrlTool()],
   ['calculate', () => new CalculateTool()],
   ['current_time', () => new CurrentTimeTool()],
-  ['read_image', () => new ReadImageTool()]
+  ['read_image', () => new ReadImageTool()],
+  ['read_video', () => new ReadVideoTool()]
 ]);
 
 /** Registers a tool implementation, including replacement search backends. */

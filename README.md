@@ -126,7 +126,7 @@ Each `chats` entry has a `messager` and optional `filters`:
 | Field | Meaning |
 | --- | --- |
 | `messager.name` | Adapter name; currently `wechat` |
-| `messager.replier` | `<provider>/<model id>` from `models.json`, using the actual ID, not its CLI alias |
+| `messager.replier` | `<provider>/<model id>` from `models.json`, or `{ "model": "provider/model-id", "maxVideoFramesPerMinute": 4 }`; use the actual model ID, not its CLI alias |
 | `messager.memoryTokenLimit` | Tokens per conversation for notes and confirmed replies; defaults to 1,000 |
 | `messager.persona` | Optional replier identity, tone, and conversational style |
 | `messager.mainAccount` | Optional exact sender ID allowed to query `/status` in a direct chat |
@@ -138,7 +138,7 @@ Each `chats` entry has a `messager` and optional `filters`:
 | `messager.dailyImageGenLimit` | Daily image generation allowance shared across this messager's conversations; defaults to `10`; `0` disables it |
 | `messager.options` | Adapter settings below |
 | `filters` | Ordered filters; omitted or `[]` skips filtering |
-| `stt` | Optional object with `type: "model"`, required `model`, and optional `audioConversionCmd`; omitted disables voice input |
+| `stt` | Optional object with `type: "model"`, required `model`, and optional `audioConversionCmd`; omitted disables voice input and video transcription |
 | `tts` | Optional `{ "type": "model", "model": "provider/model-id", "options": { ... } }` for explicitly requested voice replies |
 
 The former `messager.tools` field has been replaced by `messager.localTools`;
@@ -346,8 +346,8 @@ for an inline list. Ignored messages are removed before models see them.
 Model filters return `allowed`, `denied`, or `optional`. The first decisive result
 wins; if all abstain, the replier decides. Errors fail closed. Filter models have
 thinking disabled (`reasoning.effort: none`); choose a provider that supports that
-setting. When `read_image` is enabled for the pipeline, model filters can use it
-to inspect cached images, but receive no other local or hosted tools.
+setting. With visual lookup enabled for the pipeline, model filters can use
+`read_image` and, for retained videos, `read_video`; they receive no other local or hosted tools.
 
 ## Models
 
@@ -477,11 +477,165 @@ defer the turn. Once an asset is `available`, its bytes are streamed from
 built locally rather than taken from the response. See the
 [v2 incoming media contract](https://github.com/thisnick/agent-wechat/blob/0f4ad16e4a245e3f8a57c0b8b800d304cb425c85/docs/src/content/docs/use/quality.mdx).
 The daemon's decoded voice copy is WAV, so STT models receive it directly; raw
-`audio/silk` is rejected. Audio is limited to 20 MiB per message. Unavailable or
+`audio/silk` is rejected. Audio and video share the **25 MiB** `MAX_MEDIA_BYTES`
+limit, also applied to converted audio, STT uploads, and TTS output. Unavailable or
 unsupported media and recordings with no recognized speech are skipped with a log.
 STT request failures stop the turn rather than generating a reply from missing
 audio. Without `stt`, voice messages are ignored without downloads or model
 requests.
+
+### Incoming videos
+
+WeChat video messages are received as lazy `video` attachments. Install both
+`ffmpeg` and `ffprobe` on the **ChatServer machine**, available on PATH. ChatServer
+uses the daemon's `normal` playback copy, capped at **25 MiB**; original sources
+and thumbnails are not substituted for playback. Downloads use the same
+account-scoped media routes and bounded pending-media retries as images and voice.
+
+Configure `maxVideoFramesPerMinute` independently on the model replier and each
+model filter in `config.json`. It must be a positive safe integer and defaults
+to **4**. Existing replier strings remain supported and use that default:
+
+```json
+{
+  "chats": [{
+    "messager": {
+      "name": "wechat",
+      "replier": { "model": "provider/reply-model", "maxVideoFramesPerMinute": 4 }
+    },
+    "filters": [{
+      "type": "model",
+      "model": "provider/filter-model",
+      "maxVideoFramesPerMinute": 1
+    }]
+  }]
+}
+```
+
+The setting applies to both initial attachments and `read_video` calls made by
+that model. At rate 4, nominal samples occur at 0, 15, 30, 45 seconds, and so on.
+The nominal count is `max(1, ceil(durationSeconds * rate / 60))`, so a short clip
+receives at least one frame when the input budget allows. Frames retain the
+video ID, source message, sender, and `videoTimestampSeconds`. Restart the server
+after editing configuration; rebuilding is unnecessary.
+
+Frame selection reserves room for the model's instructions, tools, text, memory,
+transcripts, and ordinary images. If nominal sampling exceeds the available
+budget, fewer samples are spread across the clip **before extraction**, with
+`samplingTruncated: true`. Initial inputs prioritize newer videos. A video with
+no remaining frame headroom is explicitly labeled omitted rather than failing
+the whole turn. `read_video` uses the current tool-round headroom and supports
+timestamp-specific follow-ups to inspect an unsampled moment.
+
+With `supportsImageToolResults: false` (the default), sampled frames attach to
+the initial model input. The four-image snapshot limit applies to ordinary
+images, separately from the video sampling rate. With the setting `true` and
+visual lookup available, the initial input contains only video IDs; neither the
+video nor its frames are fetched until the model calls `read_video` with
+`{ "videoId": "video:...", "timestampSeconds": null, "content": null, "cursor": null }`. Keep `read_video` in `messager.localTools` for
+replier tool mode. Without that tool or lookup access, direct frame attachments
+are used. Filters and repliers each use their own model's setting.
+
+Omit `timestampSeconds` (or pass `null`) to return the
+usual frames sampled across the clip. Pass a finite, nonnegative time in seconds
+strictly less than the clip's duration to extract **one frame** at that position:
+
+```json
+{ "videoId": "video:...", "timestampSeconds": 12.5, "content": "frames", "cursor": null }
+```
+
+`durationSeconds` describes the full clip, including audio beyond the visual
+track. Frames are sampled within `visualStartSeconds` and `visualEndSeconds`.
+A `both` request outside those visual bounds can still return nearby speech,
+with `frameStatus: "unavailable"`. Frame budgets reserve the actual transcript
+and metadata size, leaving room for timestamp-specific follow-ups.
+
+With visual lookup enabled, video references survive consumed snapshots and
+server restarts. Older source labels appear in `cachedVideos`; video IDs saved
+in memory remain usable even after their labels leave that bounded list.
+As with images, videos expire **three days after the original source timestamp**;
+reading them never refreshes expiry, and startup/hourly cleanup removes expired
+files. Each conversation retains at most **30 video references** and **256 MiB of
+playback and transcript files**, evicting the oldest sources when either limit is exceeded.
+
+Remembering a reference does not download video media. Uninspected WeChat videos
+can be fetched later through their saved source reference, fenced to the original
+account and signed-in username; retrieval still depends on the daemon having the
+media available. Once downloaded, playback is cached separately in the conversation
+directory so new timestamps can be extracted after restart without downloading again.
+Transport references and video bytes never enter the model's JSON or text memory.
+
+Successful frame extraction is reused. Frames share the existing image cache and
+its expiry, byte, and entry limits; `read_image` can inspect individual cached
+frame IDs. If frames have been evicted but playback is retained, `read_video`
+extracts them again. Frames are sparse observations and do not establish what
+happens between samples. `cachedVideos` has a separate 1,000-token label allowance;
+neither source labels nor a list entry count as visual inspection or a new request.
+
+Processing accepts clips up to 30 minutes and 16,777,216 pixels per input frame.
+Frames have a maximum 1,024-pixel longest edge and a combined 20 MiB image-byte
+limit per video. Probing and extraction share a 60-second deadline, honor shutdown
+cancellation, and remove temporary files afterward. Full model input token limits
+still apply to attached and tool-returned frames; sampling automatically reduces
+to fit the remaining frame headroom. Pending downloads exhaust their bounded
+attempts across rebuilt snapshots, allowing accompanying text to proceed when a
+video remains unavailable. Raw video bytes are not saved in conversation memory.
+
+### Video transcription
+
+The same optional `stt` configuration used for voice messages enables video
+transcription. No additional model is required. Video audio is extracted as
+16 kHz mono PCM WAV in **60-second chunks**, each bounded by the shared 25 MiB
+media limit, and uploaded sequentially. The optional `audioConversionCmd` is also
+applied before each chunk's STT request. Audio extraction shares a 60-second decoder
+budget; extraction stops at the selected audio track's end, or at empty PCM data
+when its duration is unknown, so a silent video tail is never uploaded as an
+empty WAV. Earlier recognized speech is preserved. An empty advertised track
+reports `no_speech`, while an absent audio track reports `no_audio`.
+The optional conversion command keeps its existing 30-second per-chunk
+deadline. Provider waits use the configured STT model's deadlines and retries.
+
+`read_video.content` selects `"frames"`, `"transcript"`, or `"both"`. Null or
+omitted defaults to `"both"` with STT configured and `"frames"` otherwise.
+Transcript-only calls skip frame extraction; frames-only calls skip STT:
+
+```json
+{ "videoId": "video:...", "content": "transcript", "timestampSeconds": null, "cursor": null }
+```
+
+In direct attachment mode, transcript text appears under the original source
+message's `video.transcript`, alongside its frame references. In tool mode,
+transcription stays lazy and text is returned as structured tool-result data,
+separately from native image bytes. Mixed filter/replier models share successful
+work, and inspecting a video for both modalities shares the playback download.
+
+Transcripts contain `status`, `durationSeconds`, and `segments` with
+`startSeconds`, `endSeconds`, `text`, and `timing`. Compatible endpoints that
+include validated `segments` in their JSON response preserve those timestamps,
+offset into the video timeline (`timing: "segment"`). The endpoint is still
+requested with `response_format: "json"`; providers requiring a different format
+to emit timestamps fall back to text with approximate audio-chunk boundaries
+(`timing: "chunk"`). Sentence or word timing is never inferred from plain text.
+Speech is quoted media content; the WeChat sender is not assumed to be its speaker.
+
+`timestampSeconds` selects speech overlapping a **15-second window on either
+side** of that point, in addition to selecting a frame when requested. Approximate
+chunks can extend beyond the requested window. Transcript delivery is bounded to
+**2,000 tokens** per tool response and shared across the current videos in an
+initial input, with newer videos taking priority. A long transcript reports
+`truncated: true` and `nextCursor`. Continue with `content: "transcript"`, the
+same video and timestamp, and that cursor. Cursors also work for transcripts
+truncated in direct input and preserve text within an oversized segment. Older
+videos omitted by the initial transcript budget can be retrieved through the tool.
+
+Full successful transcripts, `no_audio`, and `no_speech` results are cached outside
+conversation text memory, with the video's original expiry and eviction rules.
+The cache is keyed by the configured STT model, conversion command, and extraction
+settings. It survives restart; changing these settings invalidates the stored
+transcript. Statuses distinguish `disabled`, `no_audio`, `no_speech`, `pending`,
+`failed`, and `ready`. A transcription failure keeps usable frames and remains
+retryable; it is never presented as silence. Transcripts are bounded to 256,000
+characters, 4,000 segments, and 1 MiB per persisted JSON file.
 
 ### Voice replies (TTS)
 
@@ -575,8 +729,9 @@ Omitting `tts` keeps replies in text. Restart after configuration changes.
   that is not an expiry resumes from the last processed cursor, so events the daemon
   still retains replay and are de-duplicated. Startup and expiry bootstrap the stream;
   ChatServer never pages `/threads/{thread}/messages` for history and never backfills.
-- **Media:** Text, images, and optional STT voice input are supported; video,
-  stickers, and files are skipped. The latest four new images per snapshot, each at most 5 MiB, are attached directly.
+- **Media:** Text, images, sampled video frames, and optional STT voice input are supported;
+  stickers and files are skipped. The latest four new images per snapshot, each at most 5 MiB, are attached directly.
+  Video frames use a separate per-minute sampling rate (see Incoming videos).
   Models receiving them must support image input. Pending media gets bounded
   retries; unavailable images are labeled rather than guessed.
   With `read_image` enabled, images in retained snapshot messages are also downloaded
@@ -591,7 +746,7 @@ Omitting `tts` keeps replies in text. Restart after configuration changes.
   hourly, and expired entries cannot be retrieved between cleanups. Each conversation
   keeps at most 30 images and 64 MiB of cache JSON, evicting the oldest first.
   Recent cached-image labels have a 1,000-token prompt allowance; IDs retained in
-  memory can still retrieve images omitted from that list. Without `read_image`,
+  memory can still retrieve images omitted from that list. Without either visual lookup tool,
   received images are attached directly without persistent image caching.
   Generated images are always cached before delivery; `read_image` is required
   for model inspection of these cached artifacts.
@@ -605,7 +760,7 @@ Omitting `tts` keeps replies in text. Restart after configuration changes.
   message archive. Replier memory updates are saved even when it chooses not to reply;
   filter denials skip the replier and its memory updates. Image bytes live in the
   separate image cache and do not count toward the text memory budget.
-- **Tools:** `web_search` (DuckDuckGo), `read_url`, `calculate`, `current_time`, and `read_image`
+- **Tools:** `web_search` (DuckDuckGo), `read_url`, `calculate`, `current_time`, `read_image`, and `read_video`
   are enabled by default. Models need Responses API function calling to use them.
   Page reading supports public HTTP(S) text/HTML/JSON, not PDFs or authenticated
   pages. Set `messager.localTools` to select a subset or disable local tools.

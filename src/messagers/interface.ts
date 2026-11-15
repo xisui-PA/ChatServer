@@ -1,5 +1,7 @@
 import { ConversationMemory } from '../conversations/interface';
 import type { ConversationImageAccess } from '../conversations/image-store';
+import type { ConversationVideoAccess } from '../conversations/video-store';
+import type { VideoTranscriptionAccess } from '../models/video-transcriber';
 
 /** Distinguishes media that may become available from terminal failures. */
 export type ImageLoadResult =
@@ -9,6 +11,9 @@ export type ImageLoadResult =
 /** Lazily retrieves a base64 image data URL without exposing transport credentials. */
 export interface IncomingImage {
   id: string;
+  /** Present for a sampled video frame; seconds from the start of its video. */
+  videoId?: string;
+  videoTimestampSeconds?: number;
   /** Legacy undefined means unavailable; pending media must be explicitly labeled. */
   load(signal?: AbortSignal): Promise<string | ImageLoadResult | undefined>;
 }
@@ -38,6 +43,33 @@ export interface IncomingAudio {
   load(signal?: AbortSignal): Promise<AudioLoadResult>;
 }
 
+export interface VideoFile {
+  data: Uint8Array;
+}
+
+export type VideoLoadResult =
+  | { status: 'ready'; video: VideoFile }
+  | { status: 'pending' }
+  | { status: 'unavailable'; reason?: string };
+
+/** Serializable WeChat source locator, fenced to its original signed-in identity. */
+export interface VideoSource {
+  type: 'wechat';
+  accountId: string;
+  username: string;
+  messageId: string;
+}
+
+/** Video playback bytes fetched only when frames are needed. */
+export interface IncomingVideo {
+  id: string;
+  /** Stable source identity for bounded retries across rebuilt model snapshots. */
+  retryIdentity?: object;
+  /** Serializable transport reference; never exposed in model input. */
+  source?: VideoSource;
+  load(signal?: AbortSignal): Promise<VideoLoadResult>;
+}
+
 /** One source message in a conversation, with its original author and time. */
 export interface ConversationMessage {
   /** Stable ID used by memory notes to cite this source message. */
@@ -56,6 +88,8 @@ export interface ConversationMessage {
   images?: readonly IncomingImage[];
   /** Optional voice input, transcribed before model filters and replies. */
   audio?: IncomingAudio;
+  /** Optional video input, sampled into timestamped images without transcribing audio. */
+  video?: IncomingVideo;
 }
 
 /** A message or conversation snapshot normalized for the processing pipeline. */
@@ -66,6 +100,10 @@ export interface IncomingMessage extends ConversationMessage {
   memory?: ConversationMemory;
   /** Server-scoped image cache; its methods and bytes are never serialized into JSON context. */
   imageAccess?: ConversationImageAccess;
+  /** Server-scoped retained video references and playback files, outside model JSON. */
+  videoAccess?: ConversationVideoAccess;
+  /** Configured STT capability, bound by the server; never serialized into model input. */
+  videoTranscription?: VideoTranscriptionAccess;
   /** Server-owned artifact sink; persists generated images independently of final reply success. */
   onGeneratedImages?: (images: readonly ImageFile[]) => Promise<void>;
   /** Optional operator-written background from the messager's context file. */
@@ -143,6 +181,8 @@ export interface MessagerAdapter {
   ): void | Promise<void>;
   /** Returns cached health information for authorized server status queries. */
   getStatus?(): MessagerStatus;
+  /** Restores a lazy video loader, fenced to its original signed-in identity. */
+  restoreVideo?(source: VideoSource): IncomingVideo | undefined;
   /** Releases transport resources. Called when the server closes. */
   stop?(): void | Promise<void>;
 }

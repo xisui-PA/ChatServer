@@ -16,7 +16,7 @@ const { FilterOutcome } = require('../src/filters/interface');
 const { WechatMessagerAdapter } = require('../src/messagers/wechat');
 const { ChatServer } = require('../src/server');
 const { registerMessager } = require('../src/messagers/registry');
-const { MAX_AUDIO_BYTES, MIN_VOICE_PADDING_MS, MAX_VOICE_PADDING_MS, WECHAT_SEND_TIMEOUT_MS } = require('../src/limit');
+const { MAX_MEDIA_BYTES, MIN_VOICE_PADDING_MS, MAX_VOICE_PADDING_MS, WECHAT_SEND_TIMEOUT_MS } = require('../src/limit');
 
 function wav(bits = 16, encoding = 1) {
   const frameBytes = bits / 8;
@@ -113,7 +113,7 @@ test('speech requests bind provider credentials, model, options, and WAV output'
 
 test('speech requests reject missing or excessive audio and respect deadlines and cancellation', async (t) => {
   const request = { baseUrl: 'http://speech.fixture/v1', model: 'tts-id', apiKey: 'fixture-key', text: 'Hello' };
-  t.mock.method(globalThis, 'fetch', async () => new Response('', { headers: { 'Content-Length': String(MAX_AUDIO_BYTES + 1) } }));
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { headers: { 'Content-Length': String(MAX_MEDIA_BYTES + 1) } }));
   await assert.rejects(createSpeech(request), /size limit/);
   t.mock.method(globalThis, 'fetch', async () => new Response(new Uint8Array()));
   await assert.rejects(createSpeech(request), /empty audio/);

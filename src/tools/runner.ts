@@ -1,5 +1,5 @@
 import { MAX_TOOL_ARGUMENT_CHARS, MAX_TOOL_OUTPUT_CHARS } from '../limit';
-import { Tool, ToolImageResult } from './interface';
+import { Tool, ToolExecutionContext, ToolImageResult } from './interface';
 import { CachedImage } from '../conversations/image-store';
 
 interface ToolExecutionResult {
@@ -21,7 +21,7 @@ export class ToolRunner {
   }
 
   /** Converts argument/execution errors into data the model can act on. */
-  public async execute(name: string, encodedArgs: string, signal?: AbortSignal): Promise<ToolExecutionResult> {
+  public async execute(name: string, encodedArgs: string, signal?: AbortSignal, context?: ToolExecutionContext): Promise<ToolExecutionResult> {
     signal?.throwIfAborted();
     try {
       if (encodedArgs.length > MAX_TOOL_ARGUMENT_CHARS) {
@@ -32,11 +32,12 @@ export class ToolRunner {
         throw new Error(`Tool "${name}" is not enabled.`);
       }
       const args: unknown = JSON.parse(encodedArgs);
-      const result = await tool.execute(args, signal);
+      const result = await tool.execute(args, signal, context);
       signal?.throwIfAborted();
       const images = result instanceof ToolImageResult ? result.images : [];
-      const output = JSON.stringify({ ok: true, result: result instanceof ToolImageResult
-        ? images.map((image) => ({ imageId: image.id, messageId: image.messageId, status: 'attached' })) : result });
+      const output = JSON.stringify({ ok: true, result: result instanceof ToolImageResult && result.data !== undefined ? result.data : result instanceof ToolImageResult
+        ? images.map((image) => ({ imageId: image.id, messageId: image.messageId, status: 'attached',
+          videoId: image.videoId, videoTimestampSeconds: image.videoTimestampSeconds })) : result });
       if (output.length > MAX_TOOL_OUTPUT_CHARS) {
         throw new Error('Tool output exceeds the size limit.');
       }

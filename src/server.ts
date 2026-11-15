@@ -20,10 +20,12 @@ import { ModelRegistry } from './models/runtime';
 import { createTools } from './tools/registry';
 import { ConversationMemoryStore } from './conversations/memory-store';
 import { ConversationImageStore } from './conversations/image-store';
+import { ConversationVideoStore } from './conversations/video-store';
 import { limitReplyText } from './repliers/limits';
 import { ResponsesApiError } from './models/responses-client';
 import { PendingMediaError } from './models/pending-media';
 import { VoiceTranscriber } from './models/voice-transcriber';
+import { VideoTranscriber } from './models/video-transcriber';
 import { MessagerContextFile } from './messagers/context-file';
 import { VoiceSynthesizer } from './models/voice-synthesizer';
 import { ImageGenerationPolicy } from './models/image-generation';
@@ -56,6 +58,7 @@ interface ResolvedChat {
   memoryTokenLimit: number;
   imageLookupEnabled?: boolean;
   stt?: VoiceTranscriber;
+  videoStt?: VideoTranscriber;
   tts?: VoiceSynthesizer;
   contextFile?: MessagerContextFile;
 }
@@ -116,6 +119,7 @@ export class ChatServer {
   private readonly pending = new Map<string, ConversationState>();
   private readonly memory: ConversationMemoryStore;
   private readonly images: ConversationImageStore;
+  private readonly videos: ConversationVideoStore;
   private replySlotReady = false;
   private readonly shutdown = new AbortController();
   private readonly started: ResolvedChat[] = [];
@@ -138,6 +142,7 @@ export class ChatServer {
   ) {
     this.memory = new ConversationMemoryStore(configDir);
     this.images = new ConversationImageStore(configDir);
+    this.videos = new ConversationVideoStore(configDir);
   }
 
   /** Starts the configured adapters once, cleaning up if startup fails. */
@@ -164,27 +169,32 @@ export class ChatServer {
   private buildChats(models: ModelRegistry): ResolvedChat[] {
     return this.options.chats.map((definition, index) => {
       const name = `chat-${index + 1}`;
+      const replier = typeof definition.messager.replier === 'string' ? { model: definition.messager.replier } : definition.messager.replier;
       const memoryTokenLimit = definition.messager.memoryTokenLimit ?? DEFAULT_MEMORY_TOKEN_LIMIT;
       const localTools = createTools(definition.messager.localTools);
       const imageGeneration = new ImageGenerationPolicy(definition.messager, definition.messager.apiTools);
+      const speech = definition.stt === undefined ? undefined : {
+        ...definition.stt, transcriber: models.getTranscriber(definition.stt.model)
+      };
       return {
         name,
         mainAccount: definition.messager.mainAccount,
         replier: new ModelReplier(
-          models.get(definition.messager.replier), localTools, definition.messager.persona,
-          memoryTokenLimit, definition.tts !== undefined, definition.messager.apiTools, imageGeneration
+          models.get(replier.model), localTools, definition.messager.persona,
+          memoryTokenLimit, definition.tts !== undefined, definition.messager.apiTools, imageGeneration, replier.maxVideoFramesPerMinute
         ),
-        replierModel: definition.messager.replier,
+        replierModel: replier.model,
         memoryTokenLimit,
-        imageLookupEnabled: localTools.some((tool) => tool.definition.name === 'read_image'),
+        imageLookupEnabled: localTools.some((tool) => ['read_image', 'read_video'].includes(tool.definition.name)),
         contextFile: new MessagerContextFile(this.configDir, definition.messager.name),
         tts: definition.tts === undefined ? undefined : new VoiceSynthesizer(
           models.getSynthesizer(definition.tts.model), definition.tts.options
         ),
-        stt: definition.stt === undefined ? undefined : new VoiceTranscriber(
-          models.getTranscriber(definition.stt.model),
-          definition.stt.model,
-          definition.stt.audioConversionCmd
+        stt: speech === undefined ? undefined : new VoiceTranscriber(
+          speech.transcriber, speech.model, speech.audioConversionCmd
+        ),
+        videoStt: speech === undefined ? undefined : new VideoTranscriber(
+          speech.transcriber, speech.model, speech.audioConversionCmd
         ),
         messager: createMessager(definition.messager.name, definition.messager.options ?? {}, {
           chatName: name,
@@ -199,6 +209,7 @@ export class ChatServer {
             model: spec.model === undefined ? undefined : models.get(spec.model),
             modelReference: spec.model,
             imageGenerationEnabled: imageGeneration.enabled,
+            maxVideoFramesPerMinute: spec.maxVideoFramesPerMinute,
             signal: this.shutdown.signal
           })
         )
@@ -211,8 +222,9 @@ export class ChatServer {
       this.startedAt = Date.now();
       await this.memory.start();
       await this.images.start();
+      await this.videos.start();
       const references = this.options.chats.flatMap((chat) => [
-        chat.messager.replier,
+        typeof chat.messager.replier === 'string' ? chat.messager.replier : chat.messager.replier.model,
         ...(chat.stt === undefined ? [] : [chat.stt.model]),
         ...(chat.tts === undefined ? [] : [chat.tts.model]),
         ...chat.filters.flatMap((filter) => filter.model === undefined ? [] : [filter.model])
@@ -261,7 +273,7 @@ export class ChatServer {
     this.pending.clear();
     this.conversations.clear();
     const stopping = this.started.splice(0);
-    const results = await Promise.allSettled([this.memory.close(), this.images.close(), ...stopping.map(async (chat) => {
+    const results = await Promise.allSettled([this.memory.close(), this.images.close(), this.videos.close(), ...stopping.map(async (chat) => {
       await chat.messager.stop?.();
     })]);
     const failure = results.find((result) => result.status === 'rejected');
@@ -375,6 +387,7 @@ export class ChatServer {
           isSelf: source.isSelf === true,
           images: source.images,
           audio: source.audio,
+          video: source.video,
           timestamp: source.timestamp && Number.isFinite(Date.parse(source.timestamp))
             ? new Date(Math.min(Date.now(), Date.parse(source.timestamp))).toISOString()
             : new Date().toISOString()
@@ -548,8 +561,22 @@ export class ChatServer {
     message = {
       ...message, additionalContext: await chat.contextFile?.load(),
       imageAccess: chat.imageLookupEnabled ? this.images.forConversation(memoryKey) : undefined,
+      videoAccess: chat.imageLookupEnabled ? this.videos.forConversation(memoryKey,
+        (source) => chat.messager.restoreVideo?.(source)) : undefined,
+      videoTranscription: chat.videoStt,
       onGeneratedImages: cacheGeneratedImages
     };
+    if (message.videoAccess) {
+      for (const source of message.messages ?? [message]) {
+        if (source.video) {
+          try {
+            await message.videoAccess.remember(source);
+          } catch (error) {
+            console.warn('[videos] unable to retain video source:', error);
+          }
+        }
+      }
+    }
     try {
       message = { ...message, memory: await this.memory.load(memoryKey, chat.memoryTokenLimit) };
     } catch (error) {
@@ -605,6 +632,15 @@ export class ChatServer {
         }
       } catch (error) {
         console.warn('[images] unable to load image sources for memory:', error);
+      }
+      try {
+        for (const video of await message.videoAccess?.list() ?? []) {
+          if (!sources.some((source) => source.id === video.messageId)) {
+            sources.push({ id: video.messageId, text: '', senderId: video.senderId, timestamp: video.timestamp });
+          }
+        }
+      } catch (error) {
+        console.warn('[videos] unable to load video sources for memory:', error);
       }
       await this.memory.update(memoryKey, result.memoryUpdates, sources, chat.memoryTokenLimit);
     } catch (error) {

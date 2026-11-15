@@ -10,7 +10,8 @@
  *   With the default memory limit: 8,000 + 2,000 + 1,000 = 11,000 tokens.
  * Metadata is already included in CONVERSATION_TEXT_TOKENS; do not add it again.
  * Actual memory uses messager.memoryTokenLimit; context and memory may be absent.
- * These sums exclude instructions, tool definitions/results, image estimates, and
+ * Video transcript text has a separate 2,000-token allowance per initial input.
+ * These sums exclude video transcripts, instructions, tool definitions/results, image estimates, and
  * wrapping serialization overhead. The complete input must fit MODEL_INPUT_TOKENS
  * (64,000 tokens), checked separately for each model request.
  */
@@ -69,7 +70,7 @@ export const MAX_MEMORY_SOURCE_IDS = 64;
 /** Maximum characters in memory, source, and cached image IDs; accommodates encoded WeChat IDs. */
 export const MAX_MEMORY_ID_CHARS = 1_024;
 
-// Images, voice input, and local audio conversion.
+// Images, video frames, voice input, and local media conversion.
 /** Default maximum generated image width in pixels. */
 export const DEFAULT_IMAGE_WIDTH_LIMIT = 1024;
 /** Default maximum generated image height in pixels. */
@@ -80,12 +81,32 @@ export const DEFAULT_DAILY_IMAGE_GEN_LIMIT = 10;
 export const MAX_IMAGE_BYTES = 5 * 1_024 * 1_024;
 /** Maximum base64 characters encoding an allowed image. */
 export const MAX_ENCODED_IMAGE_BYTES = 4 * Math.ceil(MAX_IMAGE_BYTES / 3);
-/** Maximum decoded bytes in one voice recording or converted audio file. */
-export const MAX_AUDIO_BYTES = 20 * 1_024 * 1_024;
-/** Maximum base64 characters encoding an allowed voice recording. */
-export const MAX_ENCODED_AUDIO_BYTES = 4 * Math.ceil(MAX_AUDIO_BYTES / 3);
+/** Shared byte cap for a video playback copy, audio recording, or converted audio file. */
+export const MAX_MEDIA_BYTES = 25 * 1_024 * 1_024;
+/** Maximum base64 characters encoding allowed audio/video media. */
+export const MAX_ENCODED_MEDIA_BYTES = 4 * Math.ceil(MAX_MEDIA_BYTES / 3);
 /** Maximum images attached to a single model snapshot. */
 export const MAX_IMAGES_PER_SNAPSHOT = 4;
+/** Positive integer sampling rate; partial minutes receive at least one frame. */
+export const MAX_VIDEO_FRAMES_PER_MINUTE = 4;
+/** Maximum video duration accepted for local frame extraction. */
+export const MAX_VIDEO_DURATION_SECONDS = 30 * 60;
+/** Maximum decoded input frame area, checked before running the video decoder. */
+export const MAX_VIDEO_PIXELS = 16_777_216;
+/** Maximum longest edge of an extracted video frame. */
+export const MAX_VIDEO_FRAME_DIMENSION = 1_024;
+/** Maximum combined encoded image bytes produced from one video. */
+export const MAX_VIDEO_FRAME_BYTES = 20 * 1_024 * 1_024;
+/** Shared deadline for probing and extracting all frames from a video. */
+export const VIDEO_PROCESSING_TIMEOUT_MS = 60_000;
+/** Maximum retained video references per conversation; oldest sources are evicted first. */
+export const MAX_CACHED_VIDEOS_PER_CONVERSATION = 30;
+/** Maximum combined playback and transcript bytes cached per conversation. */
+export const MAX_VIDEO_CACHE_BYTES = 256 * 1_024 * 1_024;
+/** Maximum JSON bytes in a conversation's video reference manifest. */
+export const MAX_VIDEO_CACHE_FILE_BYTES = 256 * 1_024;
+/** Prompt allowance for older video source labels, excluding playback bytes. */
+export const CACHED_VIDEO_REFERENCE_TOKENS = 1_000;
 /** Maximum persisted images per conversation; oldest images are evicted first. */
 export const MAX_CACHED_IMAGES_PER_CONVERSATION = 30;
 /** Maximum bytes in a conversation's image map, separate from its text memory. */
@@ -98,6 +119,18 @@ export const MAX_MEDIA_ATTEMPTS = 3;
 export const MEDIA_RESPONSE_OVERHEAD_BYTES = 64 * 1_024;
 /** Maximum characters accepted from a speech-to-text model. */
 export const MAX_TRANSCRIPT_CHARS = 32_000;
+/** Maximum retained video transcript text, across all audio chunks. */
+export const MAX_VIDEO_TRANSCRIPT_CHARS = 256_000;
+/** Maximum retained timing segments across all video audio chunks. */
+export const MAX_VIDEO_TRANSCRIPT_SEGMENTS = 4_000;
+/** Maximum JSON bytes in one persisted video transcript. */
+export const MAX_VIDEO_TRANSCRIPT_FILE_BYTES = 1_024 * 1_024;
+/** Maximum transcript tokens delivered in one initial input or tool response. */
+export const VIDEO_TRANSCRIPT_TOKENS = 2_000;
+/** Audio chunk duration for bounded, sequential video STT requests. */
+export const VIDEO_AUDIO_CHUNK_SECONDS = 60;
+/** Audio context returned on either side of a requested video timestamp. */
+export const VIDEO_TRANSCRIPT_CONTEXT_SECONDS = 15;
 /** Default deadline for a local audio conversion command. */
 export const AUDIO_CONVERSION_TIMEOUT_MS = 30_000;
 /** Maximum stderr characters retained from an audio converter. */
