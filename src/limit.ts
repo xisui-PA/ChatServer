@@ -174,7 +174,7 @@ export const MAX_PENDING_MEDIA_RETRIES = 2;
 /** Initial delay for pending-media retries; doubles on each retry. */
 export const PENDING_MEDIA_RETRY_DELAY_MS = 30_000;
 /** Default base delay before reconnecting an interrupted WeChat event stream. */
-export const WECHAT_RECONNECT_INTERVAL_MS = 1_000;
+export const WECHAT_RECONNECT_INTERVAL_MS = 60_000;
 /** Default deadline for each WeChat REST request and SSE connect/idle wait. */
 export const WECHAT_REQUEST_TIMEOUT_MS = 30_000;
 /** Maximum wait for a WeChat stream reader to acknowledge cancellation. */

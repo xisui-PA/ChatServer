@@ -36,7 +36,7 @@ export interface WechatMessagerOptions {
   accountId?: string;
   /** Optional list of thread IDs to monitor. Omit to monitor all threads. */
   chatIds?: readonly string[];
-  /** Base delay before reconnecting an interrupted event stream. Defaults to 1000 ms; doubles per failure. */
+  /** Base delay before reconnecting an interrupted event stream. Defaults to 60000 ms; doubles per failure. */
   reconnectIntervalMs?: number;
   /** Timeout for REST requests and for SSE connect/idle waits. Defaults to 30000 ms. */
   timeoutMs?: number;

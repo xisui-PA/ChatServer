@@ -313,7 +313,7 @@ conversation memory.
 | `tokenEnv` | `AGENT_WECHAT_TOKEN` | Environment variable containing the bearer token |
 | `tokenFile` | unset | Token file used when the environment token is absent; relative to the config directory |
 | `chatIds` | all chats | Exact conversation IDs to monitor; `[]` monitors none except `mainAccount`, if configured |
-| `reconnectIntervalMs` | `1000` | Base delay before reconnecting the event stream; consecutive failures back off exponentially up to a bounded cap |
+| `reconnectIntervalMs` | `60000` | Base delay before reconnecting the event stream; consecutive failures back off exponentially up to a bounded cap |
 | `timeoutMs` | `30000` | Per-request API timeout, and the deadline for opening the event stream or waiting on its next chunk or heartbeat |
 
 Tokens are read at startup and need the `read`, `send`, and `media` scopes for the

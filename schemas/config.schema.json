@@ -278,7 +278,7 @@
         },
         "reconnectIntervalMs": {
           "description": "Base delay before reconnecting the WeChat event stream, in milliseconds. Consecutive failures double the delay up to a bounded cap.",
-          "default": 1000,
+          "default": 60000,
           "allOf": [
             {
               "$ref": "#/definitions/duration"
