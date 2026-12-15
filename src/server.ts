@@ -1,8 +1,9 @@
+import { ContextLimits, resolveContextLimits } from './context-limits';
 import {
-  DEFAULT_MEMORY_TOKEN_LIMIT,
   MAX_MESSAGES_PER_SNAPSHOT,
   MAX_PENDING_MEDIA_RETRIES,
   MAX_REPLY_DELAY_MS,
+  MIN_MEMORY_TOKEN_LIMIT,
   MEMORY_RETENTION_MS,
   MIN_REPLY_DELAY_MS,
   PENDING_MEDIA_RETRY_DELAY_MS
@@ -18,7 +19,8 @@ import { Replier } from './repliers/interface';
 import { ModelReplier } from './repliers/model';
 import { ModelRegistry } from './models/runtime';
 import { createTools } from './tools/registry';
-import { ConversationMemoryStore } from './conversations/memory-store';
+import { ConversationMemoryStore, MemoryCompactor } from './conversations/memory-store';
+import { summaryInstructions } from './conversations/memory-budget';
 import { ConversationImageStore } from './conversations/image-store';
 import { ConversationVideoStore } from './conversations/video-store';
 import { limitReplyText } from './repliers/limits';
@@ -56,6 +58,7 @@ interface ResolvedChat {
   replier: Replier;
   replierModel: string;
   memoryTokenLimit: number;
+  compactMemory?: MemoryCompactor;
   imageLookupEnabled?: boolean;
   stt?: VoiceTranscriber;
   videoStt?: VideoTranscriber;
@@ -117,6 +120,7 @@ export class ChatServer {
   private ingestion: Promise<void> = Promise.resolve();
   private readonly conversations = new Map<string, ConversationState>();
   private readonly pending = new Map<string, ConversationState>();
+  private readonly limits: ContextLimits;
   private readonly memory: ConversationMemoryStore;
   private readonly images: ConversationImageStore;
   private readonly videos: ConversationVideoStore;
@@ -140,9 +144,16 @@ export class ChatServer {
     private readonly options: ChatServerOptions,
     private readonly configDir: string
   ) {
-    this.memory = new ConversationMemoryStore(configDir);
-    this.images = new ConversationImageStore(configDir);
-    this.videos = new ConversationVideoStore(configDir);
+    this.limits = resolveContextLimits(options.tokenUsageMode, options.contextLimits);
+    for (const { messager } of options.chats) {
+      const limit = messager.memoryTokenLimit;
+      if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < MIN_MEMORY_TOKEN_LIMIT || limit > this.limits.maxMemoryTokenLimit)) {
+        throw new Error(`messager.memoryTokenLimit must be between ${MIN_MEMORY_TOKEN_LIMIT} and ${this.limits.maxMemoryTokenLimit} for the configured input cap.`);
+      }
+    }
+    this.memory = new ConversationMemoryStore(configDir, this.limits);
+    this.images = new ConversationImageStore(configDir, this.limits);
+    this.videos = new ConversationVideoStore(configDir, this.limits);
   }
 
   /** Starts the configured adapters once, cleaning up if startup fails. */
@@ -170,9 +181,10 @@ export class ChatServer {
     return this.options.chats.map((definition, index) => {
       const name = `chat-${index + 1}`;
       const replier = typeof definition.messager.replier === 'string' ? { model: definition.messager.replier } : definition.messager.replier;
-      const memoryTokenLimit = definition.messager.memoryTokenLimit ?? DEFAULT_MEMORY_TOKEN_LIMIT;
-      const localTools = createTools(definition.messager.localTools);
-      const imageGeneration = new ImageGenerationPolicy(definition.messager, definition.messager.apiTools);
+      const memoryTokenLimit = definition.messager.memoryTokenLimit ?? this.limits.memoryTokenLimit;
+      const model = models.get(replier.model);
+      const localTools = createTools(definition.messager.localTools, this.limits);
+      const imageGeneration = new ImageGenerationPolicy(definition.messager, definition.messager.apiTools, this.limits.mode);
       const speech = definition.stt === undefined ? undefined : {
         ...definition.stt, transcriber: models.getTranscriber(definition.stt.model)
       };
@@ -180,10 +192,13 @@ export class ChatServer {
         name,
         mainAccount: definition.messager.mainAccount,
         replier: new ModelReplier(
-          models.get(replier.model), localTools, definition.messager.persona,
-          memoryTokenLimit, definition.tts !== undefined, definition.messager.apiTools, imageGeneration, replier.maxVideoFramesPerMinute
+          model, localTools, definition.messager.persona,
+          memoryTokenLimit, definition.tts !== undefined, definition.messager.apiTools, imageGeneration, replier.maxVideoFramesPerMinute, this.limits
         ),
         replierModel: replier.model,
+        compactMemory: this.limits.mode === 'low' ? undefined : (older, budget) => model.generate(
+          JSON.stringify(older), summaryInstructions(budget), this.shutdown.signal, { localTools: [], apiTools: [] }
+        ),
         memoryTokenLimit,
         imageLookupEnabled: localTools.some((tool) => ['read_image', 'read_video'].includes(tool.definition.name)),
         contextFile: new MessagerContextFile(this.configDir, definition.messager.name),
@@ -229,7 +244,7 @@ export class ChatServer {
         ...(chat.tts === undefined ? [] : [chat.tts.model]),
         ...chat.filters.flatMap((filter) => filter.model === undefined ? [] : [filter.model])
       ]);
-      const models = await ModelRegistry.load(this.configDir, references);
+      const models = await ModelRegistry.load(this.configDir, references, this.limits);
       if (this.closed) {
         return;
       }
@@ -543,6 +558,12 @@ export class ChatServer {
       return false;
     }
     console.log(`[chat:${chat.name}] processing ${message.messages?.length ?? 1} message(s) in ${message.channel ?? message.senderId}`);
+    // Loading, updating notes and recording delivery share a single compaction attempt per turn.
+    const { compactMemory } = chat;
+    let compact: MemoryCompactor | undefined = compactMemory && ((older, budget) => {
+      compact = undefined;
+      return compactMemory(older, budget);
+    });
     const generatedImages = new Map<ImageFile, string | undefined>();
     const cacheGeneratedImages = async (images: readonly ImageFile[]): Promise<void> => {
       const uncached = images.filter((image) => !generatedImages.has(image));
@@ -559,7 +580,7 @@ export class ChatServer {
       }
     };
     message = {
-      ...message, additionalContext: await chat.contextFile?.load(),
+      ...message, contextLimits: this.limits, additionalContext: await chat.contextFile?.load(),
       imageAccess: chat.imageLookupEnabled ? this.images.forConversation(memoryKey) : undefined,
       videoAccess: chat.imageLookupEnabled ? this.videos.forConversation(memoryKey,
         (source) => chat.messager.restoreVideo?.(source)) : undefined,
@@ -578,7 +599,7 @@ export class ChatServer {
       }
     }
     try {
-      message = { ...message, memory: await this.memory.load(memoryKey, chat.memoryTokenLimit) };
+      message = { ...message, memory: await this.memory.load(memoryKey, chat.memoryTokenLimit, compact) };
     } catch (error) {
       console.error(`[chat:${chat.name}] failed to load conversation memory:`, error);
       message = { ...message, memory: { notes: [], replies: [] } };
@@ -642,7 +663,7 @@ export class ChatServer {
       } catch (error) {
         console.warn('[videos] unable to load video sources for memory:', error);
       }
-      await this.memory.update(memoryKey, result.memoryUpdates, sources, chat.memoryTokenLimit);
+      await this.memory.update(memoryKey, result.memoryUpdates, sources, chat.memoryTokenLimit, compact);
     } catch (error) {
       console.error(`[chat:${chat.name}] failed to save conversation notes:`, error);
     }
@@ -683,7 +704,7 @@ export class ChatServer {
     if (delivered) {
       // A persistence failure must not turn confirmed delivery into a retry.
       try {
-        await this.memory.recordReply(memoryKey, reply, chat.memoryTokenLimit);
+        await this.memory.recordReply(memoryKey, reply, chat.memoryTokenLimit, compact);
       } catch (error) {
         console.error(`[chat:${chat.name}] failed to record delivered reply:`, error);
       }
@@ -712,7 +733,7 @@ export class ChatServer {
       `Deliveries: ${this.deliveries}; failures ${this.deliveryFailures}; last ${age(this.lastDeliveryAt)}`,
       `Adapter: ${chat.messager.name}${health === undefined ? '' : health.active ? ' active' : ' stopped'}; stream failures ${health?.consecutiveFailures ?? 0}`,
       `Last event: ${age(health?.lastEventAt)}; stream activity: ${age(health?.lastStreamActivityAt)}; last error: ${health?.lastError ?? 'none'} (${age(health?.lastErrorAt)})`,
-      `Delay: ${MIN_REPLY_DELAY_MS / 60_000}–${MAX_REPLY_DELAY_MS / 60_000}m; memory: ${MEMORY_RETENTION_MS / (24 * 60 * 60 * 1000)} days/${chat.memoryTokenLimit} tokens`
+      `Delay: ${MIN_REPLY_DELAY_MS / 60_000}–${MAX_REPLY_DELAY_MS / 60_000}m; memory: ${this.limits.mode === 'low' ? `${MEMORY_RETENTION_MS / 86_400_000} days` : 'no expiry'}/${chat.memoryTokenLimit} tokens`
     ].join('\n');
     await this.deliverReply(chat, message, { text: limitReplyText(text), direct: true });
   }

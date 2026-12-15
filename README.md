@@ -112,14 +112,95 @@ optional `<messager_name>_context` files, and automatically managed `conversatio
 memory and image-cache files. An empty `chats` array
 runs no adapters.
 
-Set `messager.memoryTokenLimit` to change the token budget for each conversation
-file belonging to that pipeline, for example `"memoryTokenLimit": 4000`. The
-default is 1,000; valid limits are 100–16,000 tokens.
-Notes and confirmed replies share this budget, including their compact JSON
-metadata. Memory has a separate input allowance from the message snapshot.
-Restart after changing the limit; lowering it removes the oldest entries on
-the next turn for each conversation. Three-day expiry still applies. JSON
-indentation and the file version field are not counted.
+### Token usage and conversation memory
+
+Set `tokenUsageMode` at the top level of `config.json`. If you omit it, ChatServer
+uses **high** even for existing configs. Restart ChatServer to apply changes.
+Use `--print-config` to inspect the resolved sizes without starting the server.
+
+| Mode | Recent snapshot | Context file | Default memory | Combined text |
+| --- | ---: | ---: | ---: | ---: |
+| `low` | 8,000 | 2,000 | 1,000 | 11,000 |
+| `high` | 16,000 | 4,000 | 180,000 | 200,000 |
+| `xhigh` | 32,000 | 8,000 | 760,000 | 800,000 |
+
+Memory gets 90% of the combined text allowance in `high` and 95% in `xhigh`.
+The snapshot includes metadata and cached media labels. ChatServer sends only
+the memory that exists, so short conversations use less than the allowance.
+Message and image counts, video sampling rates, the 2,048-token estimate per
+image and reply lengths stay fixed.
+
+| Additional limits in tokens | Low | High | Xhigh |
+| --- | ---: | ---: | ---: |
+| Single typed message | 2,000 | 4,000 | 8,000 |
+| Voice transcript per message | 2,000 | 2,000 | 2,000 |
+| Single proposed memory note | 300 | 1,000 | 2,000 |
+| Single local tool result | 8,000 | 12,000 | 16,000 |
+| Video transcripts per initial input or tool response | 2,000 | 2,000 | 2,000 |
+| Cached labels for each media type | 1,000 | 2,000 | 4,000 |
+
+**All modes share the same ceilings.** Each field in `contextLimits` accepts
+overrides up to its `xhigh` value. The full request ceiling is 1,000,000 tokens
+across all modes. When `xhigh` uses its entire 800,000-token text allowance,
+200,000 tokens remain for instructions, tool definitions and history, video
+transcripts, images and JSON overhead. Your provider may enforce a smaller
+context window. Set `contextLimits.modelInputTokens` to match that limit.
+
+At startup ChatServer subtracts the snapshot and messager context budgets,
+2,000 tokens for video transcripts and 4,096 tokens for instructions, tool
+definitions and JSON wrapping from the input cap. The remaining space limits
+memory. For example, a 64,000-token input cap in high mode reduces the default
+memory budget to 37,904 tokens. Explicit memory budgets that exceed the
+available space fail validation at startup.
+
+ChatServer also checks the actual request size. For local tools it reserves up to
+one eighth of the input cap for a call and its result, limited to the tool result
+budget plus 256 tokens. The newest message can use that reserve if needed.
+Video frame selection uses the space left after measuring the actual snapshot,
+transcripts, memory, images, instructions and tools. Sender ID and name limits
+also apply to media labels. The request uses the newest images and memory entries
+that fit. This leaves saved history intact. When a smaller cap takes effect
+after a restart, older history can be summarized in batches over successive
+turns. If one entry exceeds the compaction window, ChatServer summarizes a
+prefix and keeps the remaining text on disk.
+
+See [the schema](schemas/config.schema.json) for field limits.
+Each pipeline's `messager.memoryTokenLimit` overrides the global memory default.
+The range is 100 to 760,000 tokens in every mode. A lower
+`contextLimits.maxMemoryTokenLimit` reduces the preset memory default when needed.
+Explicit memory budgets must fit the configured maximum.
+This example keeps the high preset with a smaller input cap and custom memory.
+
+```json
+{
+  "tokenUsageMode": "high",
+  "contextLimits": { "modelInputTokens": 256000 },
+  "chats": [{
+    "messager": { "name": "wechat", "replier": "provider/model-id", "memoryTokenLimit": 150000 }
+  }]
+}
+```
+
+Notes and confirmed replies share one file per conversation. The budget counts
+their compact JSON including metadata, excluding indentation and the file version.
+The replier sends only new notes in `memoryUpdates.notes`. In high and xhigh
+modes it can omit `memoryUpdates.forget` unless a note was explicitly retracted
+or contradicted. Low mode requires both arrays, even when empty.
+
+- **Low** expires text after three days and removes the oldest entries when over budget.
+- **High and xhigh** keep text without time expiry. On startup, ChatServer discards
+  expired low-mode entries and makes the remaining text permanent, including in
+  idle conversations. At 95% of the effective memory budget, ChatServer asks the
+  reply model to summarize older entries without tools.
+  This can incur an extra model request. Recent entries keep roughly half the budget.
+  The summary can use up to 8,000 tokens in high or 16,000 in xhigh, subject
+  to the available space and a quarter of the effective memory budget.
+  ChatServer attempts compaction at most once per conversation turn. If the
+  summary is empty, exceeds its budget or fails to generate, the original
+  entries stay on disk. Only the portion that fits is supplied to the model.
+  The next eligible turn can retry after one minute. Summaries can lose detail.
+- Images and videos still expire after three days in every mode. Switching back
+  to low reapplies the original time and size limits to existing memory.
 
 Each `chats` entry has a `messager` and optional `filters`:
 
@@ -127,14 +208,14 @@ Each `chats` entry has a `messager` and optional `filters`:
 | --- | --- |
 | `messager.name` | Adapter name; currently `wechat` |
 | `messager.replier` | `<provider>/<model id>` from `models.json`, or `{ "model": "provider/model-id", "maxVideoFramesPerMinute": 4 }`; use the actual model ID, not its CLI alias |
-| `messager.memoryTokenLimit` | Tokens per conversation for notes and confirmed replies; defaults to 1,000 |
+| `messager.memoryTokenLimit` | Exact per-conversation budget for notes and confirmed replies, overriding the startup preset |
 | `messager.persona` | Optional replier identity, tone, and conversational style |
 | `messager.mainAccount` | Optional exact sender ID allowed to query `/status` in a direct chat |
 | `messager.localTools` | Local tool names or `{ "type": "name" }` objects; omitted enables all five built-ins, `[]` disables local tools |
 | `messager.apiTools` | Hosted tool type strings or definition objects; omitted or `[]` enables none |
 | `messager.imageGeneration` | Optional boolean; omitted enables generation when `apiTools` includes `image_generation`; `true` adds that tool, `false` removes it |
-| `messager.imageWidthLimit` | Maximum generated image width in pixels; defaults to `1024` |
-| `messager.imageHeightLimit` | Maximum generated image height in pixels; defaults to `1024` |
+| `messager.imageWidthLimit` | Maximum generated image width in pixels, defaulting to 1920 / 2560 / 3840 for low / high / xhigh |
+| `messager.imageHeightLimit` | Maximum generated image height in pixels, defaulting to 1088 / 1440 / 2160 for low / high / xhigh |
 | `messager.dailyImageGenLimit` | Daily image generation allowance shared across this messager's conversations; defaults to `10`; `0` disables it |
 | `messager.options` | Adapter settings below |
 | `filters` | Ordered filters; omitted or `[]` skips filtering |
@@ -191,8 +272,6 @@ provider or fallback. Put these settings inside `messager`:
 ```json
 {
   "imageGeneration": true,
-  "imageWidthLimit": 1024,
-  "imageHeightLimit": 1024,
   "dailyImageGenLimit": 10
 }
 ```
@@ -206,13 +285,28 @@ when generation is enabled, and WeChat sends returned bytes as image messages,
 with an optional caption. Image-only responses are supported.
 
 `imageWidthLimit` and `imageHeightLimit` are independent integer pixel limits from
-1 to 16384, each defaulting to 1024. ChatServer combines them into the provider's
-`WIDTHxHEIGHT` size string; the provider must support the requested size. The tool
-receives this size unless its configured concrete size fits within both limits.
-`auto` and larger sizes are replaced by the combined limits. ChatServer requests PNG
-and rejects returned images exceeding either dimension or the existing 5 MiB
-image byte limit. Image bytes stay outside reply JSON and conversation memory;
-confirmed memory records an image-delivery marker, any caption, and `imageIds`
+1 to 16384. Each omitted dimension uses the startup `tokenUsageMode` default.
+
+| Mode | Maximum generated image dimensions by default |
+| --- | ---: |
+| `low` | 1920 × 1088 |
+| `high` (default) | 2560 × 1440 |
+| `xhigh` | 3840 × 2160 |
+
+For example, setting only `"imageHeightLimit": 1024` in high mode allows
+images up to 2560 × 1024. ChatServer requests `size: "auto"` and tells the
+model to choose dimensions that suit the content and aspect ratio within
+both limits. Smaller images are welcome. A concrete `size` in `apiTools`
+takes precedence if it fits within both limits. Oversized settings fall
+back to `auto`.
+
+ChatServer requests JPEG with `output_compression` set to 90. An explicit PNG
+format or transparent background in the hosted tool requests PNG instead.
+ChatServer accepts JPEG and PNG results and checks the actual bytes against
+both dimension limits and the 5 MiB limit per image. JPEGs must include a
+frame header, nonempty scan data and an end marker.
+Image bytes stay outside reply JSON and conversation memory.
+Confirmed memory records an image-delivery marker, any caption, and `imageIds`
 linking the reply to its generated cache entries. These IDs count toward the
 memory budget and allow `read_image` lookup after older labels leave `cachedImages`.
 
@@ -242,7 +336,7 @@ call occurred. Ambiguous provider failures retain their reservation; failed
 delivery or rejected image bytes do not refund generation charges. Once an image
 is generated, further local-tool rounds and model retries cannot generate another
 for that reply. When quota is exhausted, image generation is removed from the
-request and text replies remain available. WeChat image delivery stages the PNG with
+request and text replies remain available. WeChat image delivery stages the JPEG or PNG with
 `POST /v1/accounts/{account}/uploads`, then sends
 `{ "kind": "image", "threadId": ..., "sourceId": ... }` to `POST /sends` with a
 fresh `Idempotency-Key`, following the
@@ -298,8 +392,8 @@ use wxids in background entries to keep them unambiguous.
 
 The background is included in model filter and replier inputs. It is shared by
 pipelines with the same messager name and re-read for each processed turn, so
-edits apply without restarting. Up to 2,000 tokens are included separately from
-the message snapshot budget; longer context is marked truncated. Missing or empty
+edits apply without restarting. Up to 2,000 / 4,000 / 8,000 tokens (low / high / xhigh) are included separately from
+the message snapshot budget. ChatServer marks longer context as truncated. Missing or empty
 files add no context, and ChatServer never creates them. Read failures log a warning
 and continue without background. Context is not sent to the STT model or saved as
 conversation memory.
@@ -569,8 +663,8 @@ Successful frame extraction is reused. Frames share the existing image cache and
 its expiry, byte, and entry limits; `read_image` can inspect individual cached
 frame IDs. If frames have been evicted but playback is retained, `read_video`
 extracts them again. Frames are sparse observations and do not establish what
-happens between samples. `cachedVideos` has a separate 1,000-token label allowance;
-neither source labels nor a list entry count as visual inspection or a new request.
+happens between samples. `cachedVideos` has a separate label allowance of 1,000 / 2,000 / 4,000 tokens (low / high / xhigh).
+Source labels and list entries alone do not establish visual inspection or a new request.
 
 Processing accepts clips up to 30 minutes and 16,777,216 pixels per input frame.
 Frames have a maximum 1,024-pixel longest edge and a combined 20 MiB image-byte
@@ -621,12 +715,14 @@ Speech is quoted media content; the WeChat sender is not assumed to be its speak
 `timestampSeconds` selects speech overlapping a **15-second window on either
 side** of that point, in addition to selecting a frame when requested. Approximate
 chunks can extend beyond the requested window. Transcript delivery is bounded to
-**2,000 tokens** per tool response and shared across the current videos in an
+**2,000 tokens in every mode** per tool response and shared across the current videos in an
 initial input, with newer videos taking priority. A long transcript reports
 `truncated: true` and `nextCursor`. Continue with `content: "transcript"`, the
 same video and timestamp, and that cursor. Cursors also work for transcripts
 truncated in direct input and preserve text within an oversized segment. Older
 videos omitted by the initial transcript budget can be retrieved through the tool.
+Voice transcripts also use the low limit of 2,000 tokens per message. The
+server ignores the retired `contextLimits.videoTranscriptTokens` setting.
 
 Full successful transcripts, `no_audio`, and `no_speech` results are cached outside
 conversation text memory, with the video's original expiry and eviction rules.
@@ -730,7 +826,8 @@ Omitting `tts` keeps replies in text. Restart after configuration changes.
   still retains replay and are de-duplicated. Startup and expiry bootstrap the stream;
   ChatServer never pages `/threads/{thread}/messages` for history and never backfills.
 - **Media:** Text, images, sampled video frames, and optional STT voice input are supported;
-  stickers and files are skipped. The latest four new images per snapshot, each at most 5 MiB, are attached directly.
+  stickers and files are skipped. Up to four new images per snapshot, each at most 5 MiB, are attached directly.
+  When the input budget is tight, newer images take priority and the snapshot marks omitted images.
   Video frames use a separate per-minute sampling rate (see Incoming videos).
   Models receiving them must support image input. Pending media gets bounded
   retries; unavailable images are labeled rather than guessed.
@@ -745,7 +842,7 @@ Omitting `tts` keeps replies in text. Restart after configuration changes.
   source timestamp; lookup never refreshes expiry. Cleanup runs at startup and
   hourly, and expired entries cannot be retrieved between cleanups. Each conversation
   keeps at most 30 images and 64 MiB of cache JSON, evicting the oldest first.
-  Recent cached-image labels have a 1,000-token prompt allowance; IDs retained in
+  Recent cached-image labels have a 1,000 / 2,000 / 4,000 token allowance (low / high / xhigh). IDs retained in
   memory can still retrieve images omitted from that list. Without either visual lookup tool,
   received images are attached directly without persistent image caching.
   Generated images are always cached before delivery; `read_image` is required
@@ -755,9 +852,7 @@ Omitting `tts` keeps replies in text. Restart after configuration changes.
   is truncated locally. Malformed reply JSON or memory updates are logged in
   full and receive one formatting-only repair request without tools; a second
   invalid result stops delivery.
-- **Memory:** Compact notes and confirmed replies persist per conversation for
-  three days, capped at 1,000 tokens by default (`messager.memoryTokenLimit`). This is summarized context, not a raw
-  message archive. Replier memory updates are saved even when it chooses not to reply;
+- **Memory** stores compact notes and confirmed replies according to the [token usage mode](#token-usage-and-conversation-memory). Replier memory updates are saved even when it chooses not to reply;
   filter denials skip the replier and its memory updates. Image bytes live in the
   separate image cache and do not count toward the text memory budget.
 - **Tools:** `web_search` (DuckDuckGo), `read_url`, `calculate`, `current_time`, `read_image`, and `read_video`

@@ -1,9 +1,5 @@
-import {
-  MAX_SEARCH_QUERY_CHARS,
-  MAX_SEARCH_RESULTS,
-  MAX_SEARCH_SNIPPET_CHARS,
-  MAX_SEARCH_TITLE_CHARS
-} from '../limit';
+import { MAX_SEARCH_QUERY_CHARS, MAX_SEARCH_RESULTS } from '../limit';
+import { LOW_CONTEXT } from '../context-limits';
 import { parseDocument } from 'htmlparser2';
 import { HtmlNode, htmlText, walkHtml } from './html';
 import { readPublicPage, publicUrl } from './http';
@@ -28,6 +24,8 @@ function hasClass(node: HtmlNode, className: string): boolean {
 /** Searches DuckDuckGo's non-JavaScript HTML results; no API key is needed. */
 export class DuckDuckGoSearchProvider implements WebSearchProvider {
   public readonly name = 'duckduckgo';
+
+  public constructor(private readonly limits = LOW_CONTEXT) {}
 
   public async search(query: string, signal?: AbortSignal): Promise<SearchResult[]> {
     const endpoint = new URL('https://html.duckduckgo.com/html/');
@@ -62,11 +60,11 @@ export class DuckDuckGoSearchProvider implements WebSearchProvider {
       let snippet = '';
       for (const candidate of walkHtml(row)) {
         if (hasClass(candidate, 'result__snippet')) {
-          snippet = htmlText(candidate, MAX_SEARCH_SNIPPET_CHARS);
+          snippet = htmlText(candidate, this.limits.maxSearchSnippetChars);
           break;
         }
       }
-      results.push({ title: htmlText(node, MAX_SEARCH_TITLE_CHARS), url: url.toString(), snippet });
+      results.push({ title: htmlText(node, this.limits.maxSearchTitleChars), url: url.toString(), snippet });
       if (results.length === MAX_SEARCH_RESULTS) {
         break;
       }

@@ -36,14 +36,14 @@ async function populate(store, key, tokenLimit) {
 test('messager memory limits are optional and validated per chat', async (t) => {
   const directory = await fixture(t);
   const chat = memoryTokenLimit => ({ messager: { name: 'wechat', replier: 'provider/model', memoryTokenLimit } });
-  const write = limit => fs.writeFile(path.join(directory, 'config.json'), JSON.stringify({ chats: [chat(limit)] }));
+  const write = limit => fs.writeFile(path.join(directory, 'config.json'), JSON.stringify({ tokenUsageMode: 'low', chats: [chat(limit)] }));
   await write(undefined);
   assert.equal((await loadConfig(directory)).values.chats[0].messager.memoryTokenLimit, undefined);
-  for (const limit of [100, 4000, 16000]) {
+  for (const limit of [100, 4000, 16000, 760000]) {
     await write(limit);
     assert.equal((await loadConfig(directory)).values.chats[0].messager.memoryTokenLimit, limit);
   }
-  for (const limit of [null, '4000', 0, -1, 99, 16001, 1000.5]) {
+  for (const limit of [null, '4000', 0, -1, 99, 760001, 1000.5]) {
     await write(limit);
     await assert.rejects(loadConfig(directory), /chats\[0\].messager.memoryTokenLimit must be an integer/);
   }
@@ -112,7 +112,7 @@ test('large memory has its own allowance and keeps the same recent-message snaps
   const memory = { notes: Array.from({ length: 4 }, () => part.notes).flat(), replies: [] };
   assert.ok(countTokens(JSON.stringify(memory)) > 8000);
   assert.ok(countTokens(JSON.stringify(memory)) < 16000);
-  const message = { id: 'latest', senderId: 'alice', text: 'What did we discuss?',
+  const message = { contextLimits: { ...store.limits, maxMemoryTokenLimit: 16000 }, id: 'latest', senderId: 'alice', text: 'What did we discuss?',
     messages: Array.from({ length: 30 }, (_, index) => ({ id: `snapshot:${index}`, senderId: 'alice', text: 'recent message '.repeat(50) })) };
   const baseline = JSON.parse(await createConversationInput(message));
   const input = JSON.parse(await createConversationInput({ ...message, memory }));
@@ -140,7 +140,7 @@ test('server uses each pipeline budget for prompts, loading, updates, and confir
   server.memory.recordReply = async (key, _reply, limit) => calls.push(['recordReply', key, limit]);
   server.deliverReply = async () => true;
   for (const [index, chat] of chats.entries()) {
-    const limit = limits[index] ?? 1000;
+    const limit = limits[index] ?? 180000;
     assert.equal(chat.memoryTokenLimit, limit);
     const key = `conversation:${index}`;
     const source = { id: 'm:1', senderId: 'alice', text: 'hello', channel: key };

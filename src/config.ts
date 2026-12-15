@@ -1,4 +1,5 @@
-import { DEFAULT_DAILY_IMAGE_GEN_LIMIT, DEFAULT_IMAGE_HEIGHT_LIMIT, DEFAULT_IMAGE_WIDTH_LIMIT, MAX_MEMORY_TOKEN_LIMIT, MIN_MEMORY_TOKEN_LIMIT, MAX_VIDEO_FRAMES_PER_MINUTE } from './limit';
+import { ContextLimits, ContextOverrides, DEFAULT_TOKEN_USAGE_MODE, resolveContextLimits, TokenUsageMode } from './context-limits';
+import { DEFAULT_DAILY_IMAGE_GEN_LIMIT, DEFAULT_IMAGE_SIZE, MIN_MEMORY_TOKEN_LIMIT, MAX_VIDEO_FRAMES_PER_MINUTE } from './limit';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import { hasFilter, listFilters } from './filters/registry';
@@ -33,9 +34,9 @@ export interface MessagerSpec {
   apiTools?: readonly ApiToolSpec[];
   /** Enable provider-hosted image generation; omitted detects image_generation in apiTools. */
   imageGeneration?: boolean;
-  /** Maximum generated image width in pixels; defaults to 1024. */
+  /** Maximum generated image width in pixels. Defaults to the token usage mode’s image size. */
   imageWidthLimit?: number;
-  /** Maximum generated image height in pixels; defaults to 1024. */
+  /** Maximum generated image height in pixels. Defaults to the token usage mode’s image size. */
   imageHeightLimit?: number;
   /** Shared daily generated-image allowance; defaults to 10, zero disables generation. */
   dailyImageGenLimit?: number;
@@ -89,6 +90,8 @@ export interface ChatDefinition {
  * Structure of config.json, used to create the chat server.
  */
 export interface ChatServerOptions {
+  tokenUsageMode?: TokenUsageMode;
+  contextLimits?: ContextOverrides;
   /** Chat pipelines served by this process. */
   chats: readonly ChatDefinition[];
 }
@@ -97,6 +100,7 @@ export interface ChatServerOptions {
  * Values used when the config file does not specify an option.
  */
 export const DEFAULT_CONFIG: ChatServerOptions = {
+  tokenUsageMode: DEFAULT_TOKEN_USAGE_MODE,
   chats: []
 };
 
@@ -244,7 +248,7 @@ function imageDimensionLimit(value: unknown, fallback: number, where: string): n
 }
 
 /** Parses the chat transport and its bound reply model. */
-function parseMessagerSpec(value: unknown, where: string): MessagerSpec {
+function parseMessagerSpec(value: unknown, where: string, limits: ContextLimits): MessagerSpec {
   if (!isRecord(value)) {
     throw new ConfigError(`${where} must be an object with "name", "replier", and optional "options".`);
   }
@@ -264,8 +268,8 @@ function parseMessagerSpec(value: unknown, where: string): MessagerSpec {
   const persona = (value.persona as string | undefined)?.trim();
   const memoryTokenLimit = value.memoryTokenLimit;
   if (memoryTokenLimit !== undefined && (!isNumber(memoryTokenLimit) || !Number.isInteger(memoryTokenLimit) ||
-    memoryTokenLimit < MIN_MEMORY_TOKEN_LIMIT || memoryTokenLimit > MAX_MEMORY_TOKEN_LIMIT)) {
-    throw new ConfigError(`${where}.memoryTokenLimit must be an integer between ${MIN_MEMORY_TOKEN_LIMIT} and ${MAX_MEMORY_TOKEN_LIMIT}.`);
+    memoryTokenLimit < MIN_MEMORY_TOKEN_LIMIT || memoryTokenLimit > limits.maxMemoryTokenLimit)) {
+    throw new ConfigError(`${where}.memoryTokenLimit must be an integer between ${MIN_MEMORY_TOKEN_LIMIT} and ${limits.maxMemoryTokenLimit} for the configured modelInputTokens and maxMemoryTokenLimit.`);
   }
   if (value.mainAccount !== undefined &&
     (!isString(value.mainAccount) || !value.mainAccount.trim())) {
@@ -275,8 +279,9 @@ function parseMessagerSpec(value: unknown, where: string): MessagerSpec {
   if (value.imageGeneration !== undefined && !isBoolean(value.imageGeneration)) {
     throw new ConfigError(`${where}.imageGeneration must be a boolean.`);
   }
-  const imageWidthLimit = imageDimensionLimit(value.imageWidthLimit, DEFAULT_IMAGE_WIDTH_LIMIT, `${where}.imageWidthLimit`);
-  const imageHeightLimit = imageDimensionLimit(value.imageHeightLimit, DEFAULT_IMAGE_HEIGHT_LIMIT, `${where}.imageHeightLimit`);
+  const defaultSize = DEFAULT_IMAGE_SIZE[limits.mode];
+  const imageWidthLimit = imageDimensionLimit(value.imageWidthLimit, defaultSize.width, `${where}.imageWidthLimit`);
+  const imageHeightLimit = imageDimensionLimit(value.imageHeightLimit, defaultSize.height, `${where}.imageHeightLimit`);
   const dailyImageGenLimit = value.dailyImageGenLimit === undefined ? DEFAULT_DAILY_IMAGE_GEN_LIMIT : value.dailyImageGenLimit;
   if (!isNumber(dailyImageGenLimit) || !Number.isSafeInteger(dailyImageGenLimit) || dailyImageGenLimit < 0) {
     throw new ConfigError(`${where}.dailyImageGenLimit must be a nonnegative safe integer.`);
@@ -372,7 +377,7 @@ function parseTtsSpec(value: unknown, where: string): TtsSpec {
 /**
  * Validates one entry of the `chats` array.
  */
-function parseChat(value: unknown, index: number): ChatDefinition {
+function parseChat(value: unknown, index: number, limits: ContextLimits): ChatDefinition {
   const where = `chats[${index}]`;
 
   if (!isRecord(value)) {
@@ -381,7 +386,7 @@ function parseChat(value: unknown, index: number): ChatDefinition {
 
   warnUnknownKeys(value, ['messager', 'filters', 'stt', 'tts'], where);
 
-  const messager = parseMessagerSpec(value.messager, `${where}.messager`);
+  const messager = parseMessagerSpec(value.messager, `${where}.messager`, limits);
 
   const filtersValue = value.filters ?? [];
   if (!Array.isArray(filtersValue)) {
@@ -406,16 +411,34 @@ function validateConfig(input: unknown, configPath: string): ChatServerOptions {
   }
 
   const record = input as Record<string, unknown>;
-  warnUnknownKeys(record, ['$schema', ...Object.keys(DEFAULT_CONFIG)], configPath);
+  warnUnknownKeys(record, ['$schema', 'contextLimits', ...Object.keys(DEFAULT_CONFIG)], configPath);
 
-  const config: ChatServerOptions = { ...DEFAULT_CONFIG };
+  const mode = record.tokenUsageMode === undefined ? DEFAULT_TOKEN_USAGE_MODE : record.tokenUsageMode;
+  if (mode !== 'low' && mode !== 'high' && mode !== 'xhigh') {
+    throw new ConfigError('tokenUsageMode must be low, high, or xhigh.');
+  }
+  if (record.contextLimits !== undefined && !isRecord(record.contextLimits)) {
+    throw new ConfigError('contextLimits must be an object.');
+  }
+  const contextLimits = record.contextLimits === undefined ? undefined : { ...record.contextLimits };
+  if (contextLimits && 'videoTranscriptTokens' in contextLimits) {
+    console.warn('Ignoring contextLimits.videoTranscriptTokens. All modes use the low transcript budget.');
+    delete contextLimits.videoTranscriptTokens;
+  }
+  const config: ChatServerOptions = { ...DEFAULT_CONFIG, tokenUsageMode: mode, contextLimits };
+  let limits: ContextLimits;
+  try {
+    limits = resolveContextLimits(mode, config.contextLimits);
+  } catch (error) {
+    throw new ConfigError((error as Error).message);
+  }
 
   if (record.chats !== undefined) {
     if (!Array.isArray(record.chats)) {
       throw new ConfigError(`${configPath}: "chats" must be an array.`);
     }
 
-    config.chats = record.chats.map((chat, index) => parseChat(chat, index));
+    config.chats = record.chats.map((chat, index) => parseChat(chat, index, limits));
   }
 
   return config;

@@ -6,7 +6,7 @@ import { videoFrameCost, videoTokenBudget } from '../models/video-budget';
 import { readVideoTranscript } from '../models/video-transcript-input';
 import { resolveVideoSource } from '../models/video-input';
 import { PendingMediaError } from '../models/pending-media';
-import { modelInputTokens } from '../models/input-budget';
+import { boundedSender, modelInputTokens } from '../models/input-budget';
 import { Tool, ToolDefinition, ToolExecutionContext, ToolImageResult, stringArgument, toolArguments } from './interface';
 
 /** Retrieves frames only from a video belonging to the bound conversation. */
@@ -59,7 +59,7 @@ export class ReadVideoTool implements Tool {
     }
     const transcript = content === 'frames' ? undefined :
       await readVideoTranscript(this.message, videoId, signal, timestampSeconds, cursor);
-    const header = { videoId, messageId: source.source.id, senderId: source.source.senderId, senderName: source.source.senderName,
+    const header = { videoId, messageId: source.source.id, ...boundedSender(source.source, this.message.contextLimits),
       timestamp: source.source.timestamp, transcript };
     // Reserve the actual transcript/metadata; a frames-only result does not need the full text allowance.
     const textReserve = modelInputTokens(JSON.stringify({ ok: true, result: { ...header,
@@ -70,8 +70,8 @@ export class ReadVideoTool implements Tool {
       : Math.max(0, context.resultTokenBudget - textReserve);
     const label = { imageId: `${videoId}:frame@1799.999999`, videoTimestampSeconds: 1799.999999 };
     const maxFrames = Math.min(
-      Math.floor(imageTokenBudget / videoFrameCost(source.source, videoId)),
-      Math.max(0, Math.floor((MAX_TOOL_OUTPUT_CHARS - JSON.stringify(header).length - 256) / (JSON.stringify(label).length + 1)))
+      Math.floor(imageTokenBudget / videoFrameCost(source.source, videoId, this.message.contextLimits)),
+      Math.max(0, Math.floor(((this.message.contextLimits?.maxToolOutputChars ?? MAX_TOOL_OUTPUT_CHARS) - JSON.stringify(header).length - 256) / (JSON.stringify(label).length + 1)))
     );
     let frames;
     let frameStatus: string | undefined;
@@ -95,12 +95,11 @@ export class ReadVideoTool implements Tool {
       }
     }
     return new ToolImageResult(frames?.frames ?? [], {
-      videoId, messageId: source.source.id, senderId: source.source.senderId, senderName: source.source.senderName,
-      timestamp: source.source.timestamp, durationSeconds: frames?.durationSeconds ?? transcript?.durationSeconds ?? source.durationSeconds,
+      ...header, durationSeconds: frames?.durationSeconds ?? transcript?.durationSeconds ?? source.durationSeconds,
       visualStartSeconds: frames?.visualStartSeconds ?? source.visualStartSeconds,
       visualEndSeconds: frames?.visualEndSeconds ?? source.visualEndSeconds,
       frameStatus, samplingTruncated: maxFrames < 1 || frames?.samplingTruncated,
-      frames: frames?.frames.map((frame) => ({ imageId: frame.id, videoTimestampSeconds: frame.videoTimestampSeconds })), transcript
+      frames: frames?.frames.map((frame) => ({ imageId: frame.id, videoTimestampSeconds: frame.videoTimestampSeconds }))
     });
   }
 }

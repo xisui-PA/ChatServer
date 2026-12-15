@@ -22,6 +22,9 @@ const { ToolRunner } = require('../src/tools/runner');
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXioAAAAASUVORK5CYII=', 'base64');
 const image = { data: png, filename: 'generated.png', mimeType: 'image/png' };
+const jpeg = Buffer.from('/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD8qqKKKAP/2Q==', 'base64');
+const jpegImage = { data: jpeg, filename: 'generated.jpg', mimeType: 'image/jpeg' };
+const imageSizes = [['low', 1920, 1088], ['high', 2560, 1440], ['xhigh', 3840, 2160]];
 const imageCall = (overrides = {}) => ({ type: 'image_generation_call', id: 'image-1', status: 'completed', result: png.toString('base64'), ...overrides });
 const textItem = text => ({ type: 'message', content: [{ type: 'output_text', text }] });
 const reply = (text = 'A cat.', extra = {}) => JSON.stringify({ reply: true, text, memoryUpdates: { notes: [], forget: [] }, ...extra });
@@ -62,28 +65,33 @@ function adapter() {
 
 test('image config defaults and overrides validate before startup', async (t) => {
   const dir = await directory(t);
-  const load = async fields => {
-    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ chats: [{ messager: {
+  const load = async (fields, tokenUsageMode) => {
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ tokenUsageMode, chats: [{ messager: {
       name: 'wechat', replier: 'fixture/chat', ...fields
     } }] }));
     return (await loadConfig(dir)).values.chats[0].messager;
   };
   const defaults = await load({});
   assert.equal(defaults.imageGeneration, undefined);
-  assert.equal(defaults.imageWidthLimit, 1024);
-  assert.equal(defaults.imageHeightLimit, 1024);
+  assert.equal(defaults.imageWidthLimit, 2560);
+  assert.equal(defaults.imageHeightLimit, 1440);
   assert.equal(defaults.dailyImageGenLimit, 10);
   const config = await load({ imageGeneration: true, imageWidthLimit: 1536, imageHeightLimit: 512, dailyImageGenLimit: 2 });
   assert.equal(config.imageGeneration, true);
   assert.equal(config.imageWidthLimit, 1536);
   assert.equal(config.imageHeightLimit, 512);
   assert.equal(config.dailyImageGenLimit, 2);
-  const widthOnly = await load({ imageWidthLimit: 1536 });
-  assert.equal(widthOnly.imageWidthLimit, 1536);
-  assert.equal(widthOnly.imageHeightLimit, 1024);
-  const heightOnly = await load({ imageHeightLimit: 1536 });
-  assert.equal(heightOnly.imageWidthLimit, 1024);
-  assert.equal(heightOnly.imageHeightLimit, 1536);
+  for (const [mode, width, height] of imageSizes) {
+    const preset = await load({}, mode);
+    assert.equal(preset.imageWidthLimit, width);
+    assert.equal(preset.imageHeightLimit, height);
+    const widthOnly = await load({ imageWidthLimit: 1280 }, mode);
+    assert.equal(widthOnly.imageWidthLimit, 1280);
+    assert.equal(widthOnly.imageHeightLimit, height);
+    const heightOnly = await load({ imageHeightLimit: 768 }, mode);
+    assert.equal(heightOnly.imageWidthLimit, width);
+    assert.equal(heightOnly.imageHeightLimit, 768);
+  }
   const boundaries = await load({ imageWidthLimit: 1, imageHeightLimit: 16384 });
   assert.equal(boundaries.imageWidthLimit, 1);
   assert.equal(boundaries.imageHeightLimit, 16384);
@@ -101,27 +109,63 @@ test('image config defaults and overrides validate before startup', async (t) =>
   }
 });
 
+test('server requests automatic sizing, prompts with mode limits and validates returned PNGs', async t => {
+  const dir = await directory(t);
+  const f = await fixture(t, () => ({ output: [imageCall()] }));
+  registerMessager('image-size-fixture', () => ({ name: 'fixture', start() {}, reply() {} }));
+  for (const [mode, width, height] of [...imageSizes, [undefined, 2560, 1440]]) {
+    const server = new ChatServer({ tokenUsageMode: mode, chats: [{
+      messager: { name: 'image-size-fixture', replier: 'fixture/chat', localTools: [], imageGeneration: true },
+      filters: []
+    }] }, dir);
+    const [chat] = server.buildChats(f.models);
+    await chat.replier.replyTo({ ...message }, FilterOutcome.Optional);
+    const request = f.requests.at(-1);
+    const size = `${width}x${height}`;
+    assert.deepEqual(request.tools[0], { type: 'image_generation', size: 'auto', output_format: 'jpeg', output_compression: 90 });
+    assert.ok(request.instructions.includes(`maximum dimensions are ${size} pixels`));
+    assert.match(request.instructions, /Smaller images are fine/);
+    const data = Buffer.from(png);
+    data.writeUInt32BE(width, 16);
+    data.writeUInt32BE(height, 20);
+    const decode = () => generatedImages([imageCall({ result: data.toString('base64') })], size);
+    assert.equal(decode().length, 1);
+    data.writeUInt32BE(height + 1, 20);
+    assert.throws(decode, /imageHeightLimit/);
+    await server.close();
+  }
+});
+
 test('explicit image support overrides apiTools detection and bounds hosted size without mutating config', () => {
-  const tools = [{ type: 'image_generation', size: '1536x1024', quality: 'high', output_format: 'jpeg' }, { type: 'web_search' }];
+  const tools = [{ type: 'image_generation', size: '1536x1024', quality: 'high', output_format: 'jpeg', output_compression: 5 }, { type: 'web_search' }];
   const snapshot = JSON.stringify(tools);
   assert.equal(new ImageGenerationPolicy({}, []).enabled, false);
-  const auto = new ImageGenerationPolicy({}, tools);
+  const auto = new ImageGenerationPolicy({}, tools, 'low');
   assert.equal(auto.enabled, true);
   assert.deepEqual(auto.tools(tools), [{ type: 'web_search' }, {
-    type: 'image_generation', size: '1024x1024', quality: 'high', output_format: 'png'
+    type: 'image_generation', size: '1536x1024', quality: 'high', output_format: 'jpeg', output_compression: 90
   }]);
   assert.deepEqual(new ImageGenerationPolicy({ imageGeneration: false }, tools).tools(tools), [{ type: 'web_search' }]);
   assert.deepEqual(new ImageGenerationPolicy({ imageGeneration: true }).tools([]), [
-    { type: 'image_generation', size: '1024x1024', output_format: 'png' }
+    { type: 'image_generation', size: 'auto', output_format: 'jpeg', output_compression: 90 }
   ]);
   const larger = new ImageGenerationPolicy({ imageWidthLimit: 1536, imageHeightLimit: 1536 }, tools);
   assert.equal(larger.tools(tools)[1].size, '1536x1024');
-  const landscape = new ImageGenerationPolicy({ imageGeneration: true, imageWidthLimit: 1536 });
-  assert.equal(landscape.tools([])[0].size, '1536x1024');
-  const portrait = new ImageGenerationPolicy({ imageGeneration: true, imageHeightLimit: 1536 });
-  assert.equal(portrait.tools([])[0].size, '1024x1536');
-  assert.equal(portrait.tools(tools)[1].size, '1024x1536');
-  assert.equal(auto.tools([{ type: 'image_generation', size: 'auto' }])[0].size, '1024x1024');
+  const landscape = new ImageGenerationPolicy({ imageGeneration: true, imageWidthLimit: 1536 }, [], 'low');
+  assert.equal(landscape.size, '1536x1088');
+  assert.equal(landscape.tools([])[0].size, 'auto');
+  const portrait = new ImageGenerationPolicy({ imageGeneration: true, imageHeightLimit: 2048 }, [], 'low');
+  assert.equal(portrait.size, '1920x2048');
+  assert.equal(portrait.tools([])[0].size, 'auto');
+  assert.equal(auto.tools([{ type: 'image_generation', size: '1920x1088' }])[0].size, '1920x1088');
+  for (const size of ['auto', '1921x1088', '1920x1089']) {
+    assert.equal(auto.tools([{ type: 'image_generation', size }])[0].size, 'auto');
+  }
+  for (const options of [{ output_format: 'png' }, { background: 'transparent' }]) {
+    const [tool] = auto.tools([{ type: 'image_generation', ...options, output_compression: 75 }]);
+    assert.equal(tool.output_format, 'png');
+    assert.equal('output_compression' in tool, false);
+  }
   assert.deepEqual(new ImageGenerationPolicy({ dailyImageGenLimit: 0 }, tools).tools(tools), [{ type: 'web_search' }]);
   assert.equal(JSON.stringify(tools), snapshot);
 });
@@ -155,7 +199,7 @@ test('returned image dimensions and bytes are validated rather than trusting met
   assert.deepEqual(generatedImages([imageCall()]), [image]);
   for (const [offset, dimension] of [[16, 'imageWidthLimit'], [20, 'imageHeightLimit']]) {
     const oversized = Buffer.from(png);
-    oversized.writeUInt32BE(1025, offset);
+    oversized.writeUInt32BE(offset === 16 ? 2561 : 1441, offset);
     assert.throws(() => generatedImages([imageCall({ result: oversized.toString('base64'), size: '1x1' })]), new RegExp(dimension));
   }
   for (const overrides of [{ status: 'failed' }, { result: null }, { result: 'invalid!' },
@@ -164,17 +208,59 @@ test('returned image dimensions and bytes are validated rather than trusting met
   }
 });
 
+test('JPEG dimensions come from the frame header and invalid or unsupported results are rejected', () => {
+  const decode = data => generatedImages([imageCall({ result: data.toString('base64'), size: '1x1', output_format: 'png' })]);
+  assert.deepEqual(decode(jpeg), [jpegImage]);
+  const frame = jpeg.indexOf(Buffer.from([0xff, 0xc0]));
+  assert.ok(frame > 0);
+  const data = Buffer.from(jpeg);
+  data[frame + 1] = 0xc2; // Progressive JPEG frame header.
+  data.writeUInt16BE(1440, frame + 5);
+  data.writeUInt16BE(2560, frame + 7);
+  assert.equal(decode(data).length, 1);
+  for (const [width, height] of [[2561, 1440], [2560, 1441], [0, 1], [1, 0]]) {
+    data.writeUInt16BE(height, frame + 5);
+    data.writeUInt16BE(width, frame + 7);
+    assert.throws(() => decode(data), /imageWidthLimit/);
+  }
+  const scan = jpeg.indexOf(Buffer.from([0xff, 0xda]));
+  const scanData = scan + 2 + jpeg.readUInt16BE(scan + 2);
+  assert.ok(scan > frame && scanData < jpeg.length - 2);
+  const duplicate = Buffer.from(jpeg);
+  duplicate[scan + 7] = duplicate[scan + 5];
+  assert.throws(() => decode(duplicate), /JPEG with a duplicate scan component/);
+  for (const invalid of [jpeg.subarray(0, frame + 8), Buffer.from('ffd8ffe00000', 'hex'),
+    Buffer.from('ffd8ffc0000b080001000101011100', 'hex'), jpeg.subarray(0, scan), jpeg.subarray(0, -2),
+    Buffer.concat([jpeg.subarray(0, scanData), Buffer.from([0xff, 0xd9])]),
+    Buffer.concat([jpeg.subarray(0, scan), Buffer.from([0xff, 0xd9])]),
+    Buffer.from('ffd8ffda0002ffd9', 'hex'), Buffer.from('GIF89a'), Buffer.from('RIFF0000WEBP')]) {
+    assert.throws(() => decode(invalid), /JPEG/);
+  }
+});
+
+test('generated JPEG and PNG retain the 5 MiB decoded byte limit', () => {
+  assert.equal(MAX_IMAGE_BYTES, 5 * 1024 * 1024);
+  for (const original of [jpeg, png]) {
+    const padded = Buffer.alloc(MAX_IMAGE_BYTES + 1);
+    original.copy(padded);
+    const decode = length => generatedImages([imageCall({ result: padded.subarray(0, length).toString('base64') })]);
+    assert.equal(decode(MAX_IMAGE_BYTES)[0].data.length, MAX_IMAGE_BYTES);
+    assert.throws(() => decode(MAX_IMAGE_BYTES + 1), /oversized|MiB/);
+  }
+});
+
 test('provider generation delivers image-only output and exhausts the daily cap while preserving text replies', async (t) => {
-  const f = await fixture(t, (_request, round) => ({ output: round <= 2 ? [imageCall()] : [textItem(reply('Daily limit reached.'))] }));
+  const f = await fixture(t, (_request, round) => ({ output: round <= 2
+    ? [imageCall({ result: (round === 1 ? jpeg : png).toString('base64') })] : [textItem(reply('Daily limit reached.'))] }));
   const policy = new ImageGenerationPolicy({ imageGeneration: true, dailyImageGenLimit: 2 });
   const replier = new ModelReplier(f.model, [], undefined, undefined, false, [], policy);
   for (let index = 0; index < 2; index++) {
     const result = await replier.replyTo({ ...message, channel: `chat-${index}` }, FilterOutcome.Optional);
     assert.equal(result.reply.text, '');
-    assert.deepEqual(result.reply.images, [image]);
+    assert.deepEqual(result.reply.images, [index === 0 ? jpegImage : image]);
     assert.equal(result.reply.channel, `chat-${index}`);
     assert.equal(f.requests[index].max_tool_calls, 1);
-    assert.deepEqual(f.requests[index].tools, [{ type: 'image_generation', size: '1024x1024', output_format: 'png' }]);
+    assert.deepEqual(f.requests[index].tools, [{ type: 'image_generation', size: 'auto', output_format: 'jpeg', output_compression: 90 }]);
   }
   const result = await replier.replyTo(message, FilterOutcome.Optional);
   assert.equal(f.requests.length, 3);
@@ -260,8 +346,8 @@ test('WeChat stages image bytes, sends them separately, and respects direct rout
       const file = options.body.get('file');
       uploads.push({ name: file.name, type: file.type,
         bytes: Buffer.from(await file.arrayBuffer()) });
-      return new Response(JSON.stringify({ id: `source-${uploads.length}`, mediaType: 'image/png',
-        name: 'generated.png', byteLength: png.length, sha256: '0'.repeat(64),
+      return new Response(JSON.stringify({ id: `source-${uploads.length}`, mediaType: file.type,
+        name: file.name, byteLength: file.size, sha256: '0'.repeat(64),
         createdAt: new Date().toISOString() }), { status: 201 });
     }
     assert.ok(url.endsWith('/v1/accounts/wxid_bot/sends'), url);
@@ -278,7 +364,7 @@ test('WeChat stages image bytes, sends them separately, and respects direct rout
   });
   const transport = adapter();
   await transport.reply(message, { text: 'A cat.', images: [image], direct: true });
-  await transport.reply(message, { text: '', images: [image] });
+  await transport.reply(message, { text: '', images: [jpegImage] });
   // The v2 API has no combined image/text send, so the caption is a separate text send.
   assert.deepEqual(sends, [
     { kind: 'image', threadId: message.senderId, sourceId: 'source-1' },
@@ -286,8 +372,9 @@ test('WeChat stages image bytes, sends them separately, and respects direct rout
     { kind: 'image', threadId: message.channel, sourceId: 'source-2' }
   ]);
   assert.deepEqual(uploads.map(item => [item.name, item.type]),
-    [['generated.png', 'image/png'], ['generated.png', 'image/png']]);
-  assert.ok(uploads.every(item => item.bytes.equals(png)));
+    [['generated.png', 'image/png'], ['generated.jpg', 'image/jpeg']]);
+  assert.ok(uploads[0].bytes.equals(png));
+  assert.ok(uploads[1].bytes.equals(jpeg));
   // Images cannot be mixed with synthesized voice audio.
   await assert.rejects(transport.reply(message, { images: [image], audio: { data: Buffer.from('ID3'),
     filename: 'voice.mp3', mimeType: 'audio/mpeg' } }), /voice audio/);
@@ -340,7 +427,8 @@ test('pipeline wiring allows image requests through model filters and records on
   assert.equal(delivered, true);
   assert.match(f.requests[0].instructions, /Generating and editing images are supported/);
   assert.equal(f.requests[0].tools, undefined);
-  assert.equal(f.requests[1].tools[0].size, '1536x1024');
+  assert.equal(f.requests[1].tools[0].size, 'auto');
+  assert.match(f.requests[1].instructions, /maximum dimensions are 1536x1024 pixels/);
   const memory = await server.memory.load('conversation');
   assert.equal(memory.replies[0].text, '[Generated 1 image(s)]');
   assert.ok(!JSON.stringify(memory).includes(png.toString('base64')));

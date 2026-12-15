@@ -1,9 +1,10 @@
+import { LOW_CONTEXT } from '../context-limits';
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import {
-  CONVERSATION_ID_TOKENS, MAX_CACHED_IMAGES_PER_CONVERSATION, MAX_IMAGE_CACHE_FILE_BYTES, MAX_MEMORY_ID_CHARS,
-  MEMORY_CLEANUP_INTERVAL_MS, MEMORY_RETENTION_MS, SENDER_NAME_TOKENS
+  MAX_CACHED_IMAGES_PER_CONVERSATION, MAX_IMAGE_CACHE_FILE_BYTES, MAX_MEMORY_ID_CHARS,
+  MEMORY_CLEANUP_INTERVAL_MS, MEMORY_RETENTION_MS
 } from '../limit';
 import { ConversationMessage, ImageFile as GeneratedImageFile, IncomingImage } from '../messagers/interface';
 import { imageDataUrl } from '../messagers/images';
@@ -68,7 +69,7 @@ export class ConversationImageStore {
   private operations: Promise<void> = Promise.resolve();
   private timer?: ReturnType<typeof setInterval>;
 
-  public constructor(configDir: string) {
+  public constructor(configDir: string, private readonly limits = LOW_CONTEXT) {
     this.directory = path.join(configDir, 'conversations');
   }
 
@@ -112,8 +113,8 @@ export class ConversationImageStore {
           return;
         }
         images[image.id] = {
-          id: image.id, messageId: source.id, senderId: boundedText(source.senderId, CONVERSATION_ID_TOKENS),
-          senderName: source.senderName ? boundedText(source.senderName, SENDER_NAME_TOKENS) : undefined,
+          id: image.id, messageId: source.id, senderId: boundedText(source.senderId, this.limits.conversationIdTokens),
+          senderName: source.senderName ? boundedText(source.senderName, this.limits.senderNameTokens) : undefined,
           timestamp: new Date(timestamp).toISOString(),
           expiresAt: new Date(timestamp + MEMORY_RETENTION_MS).toISOString(), dataUrl: validateDataUrl(dataUrl),
           ...(image.videoId === undefined ? {} : { videoId: image.videoId, videoTimestampSeconds: image.videoTimestampSeconds })
@@ -208,8 +209,8 @@ export class ConversationImageStore {
         const timestamp = Date.parse(image.timestamp);
         if (timestamp <= now && timestamp + MEMORY_RETENTION_MS > now) {
           images[id] = {
-            ...imageReference(image), senderId: boundedText(image.senderId, CONVERSATION_ID_TOKENS),
-            senderName: image.senderName ? boundedText(image.senderName, SENDER_NAME_TOKENS) : undefined,
+            ...imageReference(image), senderId: boundedText(image.senderId, this.limits.conversationIdTokens),
+            senderName: image.senderName ? boundedText(image.senderName, this.limits.senderNameTokens) : undefined,
             timestamp: image.timestamp, expiresAt: new Date(timestamp + MEMORY_RETENTION_MS).toISOString(), dataUrl: image.dataUrl
           };
         }

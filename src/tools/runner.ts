@@ -11,7 +11,7 @@ interface ToolExecutionResult {
 export class ToolRunner {
   private readonly tools = new Map<string, Tool>();
 
-  public constructor(tools: readonly Tool[]) {
+  public constructor(tools: readonly Tool[], private readonly maxOutputChars = MAX_TOOL_OUTPUT_CHARS) {
     for (const tool of tools) {
       if (this.tools.has(tool.definition.name)) {
         throw new Error(`Duplicate tool name "${tool.definition.name}".`);
@@ -38,7 +38,7 @@ export class ToolRunner {
       const output = JSON.stringify({ ok: true, result: result instanceof ToolImageResult && result.data !== undefined ? result.data : result instanceof ToolImageResult
         ? images.map((image) => ({ imageId: image.id, messageId: image.messageId, status: 'attached',
           videoId: image.videoId, videoTimestampSeconds: image.videoTimestampSeconds })) : result });
-      if (output.length > MAX_TOOL_OUTPUT_CHARS) {
+      if (output.length > this.maxOutputChars) {
         throw new Error('Tool output exceeds the size limit.');
       }
       return { output, images };

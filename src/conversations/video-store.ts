@@ -1,10 +1,11 @@
+import { LOW_CONTEXT } from '../context-limits';
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import {
-  CONVERSATION_ID_TOKENS, MAX_CACHED_VIDEOS_PER_CONVERSATION, MAX_MEMORY_ID_CHARS,
+  MAX_CACHED_VIDEOS_PER_CONVERSATION, MAX_MEMORY_ID_CHARS,
   MAX_MEDIA_BYTES, MAX_VIDEO_CACHE_BYTES, MAX_VIDEO_CACHE_FILE_BYTES, MAX_VIDEO_DURATION_SECONDS,
-  MEMORY_CLEANUP_INTERVAL_MS, MEMORY_RETENTION_MS, SENDER_NAME_TOKENS
+  MEMORY_CLEANUP_INTERVAL_MS, MEMORY_RETENTION_MS
 } from '../limit';
 import { MAX_VIDEO_TRANSCRIPT_FILE_BYTES } from '../limit';
 import { validVideoTranscript, VideoTranscript } from '../models/video-transcript';
@@ -75,7 +76,7 @@ export class ConversationVideoStore {
   private operations: Promise<void> = Promise.resolve();
   private timer?: ReturnType<typeof setInterval>;
 
-  public constructor(configDir: string) {
+  public constructor(configDir: string, private readonly limits = LOW_CONTEXT) {
     this.directory = path.join(configDir, 'conversations');
   }
 
@@ -116,8 +117,8 @@ export class ConversationVideoStore {
         }
         videos[source.video.id] = {
           id: source.video.id, messageId: source.id,
-          senderId: boundedText(source.senderId, CONVERSATION_ID_TOKENS),
-          senderName: source.senderName ? boundedText(source.senderName, SENDER_NAME_TOKENS) : undefined,
+          senderId: boundedText(source.senderId, this.limits.conversationIdTokens),
+          senderName: source.senderName ? boundedText(source.senderName, this.limits.senderNameTokens) : undefined,
           timestamp: new Date(timestamp).toISOString(), expiresAt: new Date(timestamp + MEMORY_RETENTION_MS).toISOString(),
           source: source.video.source
         };

@@ -1,3 +1,4 @@
+import type { ContextLimits } from '../context-limits';
 import { ConversationMemory } from '../conversations/interface';
 import type { ConversationImageAccess } from '../conversations/image-store';
 import type { ConversationVideoAccess } from '../conversations/video-store';
@@ -94,6 +95,8 @@ export interface ConversationMessage {
 
 /** A message or conversation snapshot normalized for the processing pipeline. */
 export interface IncomingMessage extends ConversationMessage {
+  /** Startup budgets used by filters, repliers, and their media tools. */
+  contextLimits?: ContextLimits;
   /** Individual source messages, in order, for bundles and conversation snapshots. */
   messages?: readonly ConversationMessage[];
   /** Pruned, persistent conversation notes and confirmed sent replies. */

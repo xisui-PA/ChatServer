@@ -1,30 +1,18 @@
-import {
-  CACHED_IMAGE_REFERENCE_TOKENS,
-  CACHED_VIDEO_REFERENCE_TOKENS,
-  CONVERSATION_ID_TOKENS,
-  CONVERSATION_METADATA_TOKENS,
-  CONVERSATION_TEXT_TOKENS,
-  MAX_IMAGES_PER_SNAPSHOT,
-  MAX_MEDIA_ATTEMPTS,
-  MAX_MEMORY_TOKEN_LIMIT,
-  MAX_MESSAGES_PER_SNAPSHOT,
-  MESSAGER_CONTEXT_TOKENS,
-  MESSAGE_TEXT_TOKENS,
-  MIN_MESSAGE_TEXT_TOKENS,
-  SENDER_NAME_TOKENS,
-  VIDEO_TRANSCRIPT_TOKENS
-} from '../limit';
-import { ConversationMessage, IncomingImage, IncomingMessage } from '../messagers/interface';
+import { MAX_IMAGES_PER_SNAPSHOT, MAX_MEDIA_ATTEMPTS, MAX_MESSAGES_PER_SNAPSHOT, VIDEO_TRANSCRIPT_TOKENS } from '../limit';
+import { ContextLimits, LOW_CONTEXT } from '../context-limits';
+import { fittingMemory } from '../conversations/memory-budget';
+import type { ConversationMemory } from '../conversations/interface';
+import { IncomingImage, IncomingMessage } from '../messagers/interface';
 import { ImageUnavailableError } from '../messagers/images';
 import { ResponseItem } from './responses-client';
-import { boundedText } from './input-budget';
+import { boundedSender, boundedText, modelInputTokens } from './input-budget';
 import { countTokens } from './tokens';
 import { PendingMediaError } from './pending-media';
 import type { CachedImage } from '../conversations/image-store';
 import { isRecord, isString } from '../type-guards';
 import { readConversationVideo } from './video-input';
 import { readVideoTranscript } from './video-transcript-input';
-import { videoFrameCost, videoFrameReferenceCost, videoTokenBudget } from './video-budget';
+import { videoFrameCost, videoFrameReferenceCost } from './video-budget';
 import { validateVideoFrameRate } from './video-frames';
 import { MAX_VIDEO_FRAMES_PER_MINUTE } from '../limit';
 
@@ -101,28 +89,76 @@ export async function readConversationImage(message: IncomingMessage, imageId: s
   return message.imageAccess.get(imageId);
 }
 
-/** Display names are optional, bounded data; IDs remain available for attribution. */
-function boundedSenderName(message: ConversationMessage): string | undefined {
-  const name = message.senderName?.trim();
-  return name ? boundedText(name, SENDER_NAME_TOKENS) : undefined;
+type SnapshotMessage = Record<string, unknown> & { text: string; video?: Record<string, unknown> };
+
+/** Fit a Unicode prefix using the actual serialized cost, including JSON escapes and the marker. */
+function fitMessageText(item: SnapshotMessage, fits: () => boolean, fallback: string): void {
+  const original = item.text;
+  const characters = Array.from(original.replace(/\n\[truncated\]$/, ''));
+  let low = 0;
+  let high = characters.length;
+  const prefix = (length: number) => `${characters.slice(0, length).join('').trimEnd()}\n[truncated]`;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    item.text = prefix(middle);
+    if (fits()) {
+      low = middle;
+    } else {
+      high = middle - 1;
+    }
+  }
+  item.text = low > 0 ? prefix(low) : fallback;
+}
+
+/** Trim in priority order, searching for a prefix only when removing the text would suffice. */
+function trimTextToFit(items: SnapshotMessage[], fits: () => boolean): boolean {
+  if (fits()) {
+    return true;
+  }
+  for (const item of items) {
+    const original = item.text;
+    const marker = '\n[truncated]';
+    if (countTokens(original) <= countTokens(marker)) {
+      continue;
+    }
+    item.text = marker;
+    if (fits()) {
+      item.text = original;
+      fitMessageText(item, fits, marker);
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Bounds serialized JSON, preserving recent messages and valid structure. */
-function boundedSnapshot(message: IncomingMessage): Record<string, unknown>[] {
+function boundedSnapshot(message: IncomingMessage, limits: ContextLimits): SnapshotMessage[] {
   const sources = (message.messages ?? [message]).slice(-MAX_MESSAGES_PER_SNAPSHOT);
-  const messages = sources.map((source) => ({
-    id: source.id ?? '', senderId: boundedText(source.senderId, CONVERSATION_ID_TOKENS),
-    senderName: boundedSenderName(source),
-    timestamp: source.timestamp, isSelf: source.isSelf === true,
-    text: boundedText(source.text, MESSAGE_TEXT_TOKENS),
-    images: source.images?.slice(-MAX_IMAGES_PER_SNAPSHOT).map((image) => ({ id: image.id })),
-    video: source.video ? { id: source.video.id, status: 'not_loaded' } : undefined
-  }));
-  while (countTokens(JSON.stringify(messages)) > CONVERSATION_TEXT_TOKENS - CONVERSATION_METADATA_TOKENS) {
-    if (messages.length > 1) {
-      messages.shift();
-    } else {
-      messages[0].text = boundedText(messages[0].text, MIN_MESSAGE_TEXT_TOKENS);
+  const budget = limits.conversationTextTokens - limits.conversationMetadataTokens;
+  const messages: SnapshotMessage[] = [];
+  // Walk backwards so an oversized batch never needs to be encoded in full.
+  let estimate = 2;
+  for (const source of sources.reverse()) {
+    const item = {
+      id: source.id ?? '', ...boundedSender(source, limits),
+      timestamp: source.timestamp, isSelf: source.isSelf === true,
+      text: boundedText(source.text, limits.messageTextTokens),
+      images: source.images?.slice(-MAX_IMAGES_PER_SNAPSHOT).map((image) => ({ id: image.id })),
+      video: source.video ? { id: source.video.id, status: 'not_loaded' } : undefined
+    };
+    estimate += countTokens(JSON.stringify(item)) + 1;
+    messages.unshift(item);
+    if (estimate > budget && countTokens(JSON.stringify(messages)) > budget) {
+      if (messages.length > 1) {
+        messages.shift();
+      } else {
+        item.text = boundedText(item.text, limits.minMessageTextTokens);
+        const fits = () => countTokens(JSON.stringify(messages)) <= budget;
+        if (!fits()) {
+          // If even the message header exceeds this allocation, use the actual envelope below.
+          fitMessageText(item, fits, item.text);
+        }
+      }
       break;
     }
   }
@@ -166,19 +202,60 @@ async function loadImage(image: IncomingImage, signal?: AbortSignal): Promise<st
 
 /** Keeps image bytes out of JSON text while retaining source IDs and message order. */
 async function buildInput(message: IncomingMessage, attachImages: boolean, attachVideoFrames: boolean, signal?: AbortSignal, options: ConversationInputOptions = {}): Promise<string | readonly ResponseItem[]> {
-  const messages = boundedSnapshot(message);
+  const limits = message.contextLimits ?? LOW_CONTEXT;
+  const messages = boundedSnapshot(message, limits);
+  const context = message.additionalContext?.trim();
+  const background = context ? { text: boundedText(context, limits.messagerContextTokens) } : undefined;
+  const envelope = {
+    channel: boundedText(message.channel ?? message.senderId, limits.conversationIdTokens),
+    messages, currentTimestamp: new Date().toISOString()
+  };
+  const tools = Array.isArray(options.tools) ? options.tools : [];
+  const withTools = tools.length > 0;
+  // Leave room for the first call and its result without dedicating most of a small window to tools.
+  const toolReserve = tools.some(tool => isRecord(tool) && tool.type === 'function')
+    ? Math.min(limits.toolResultTokens + 256, Math.floor(limits.modelInputTokens / 8)) : 0;
+  const initialLimit = limits.modelInputTokens - toolReserve;
+  const requestTokens = (input: string | readonly ResponseItem[]) => {
+    const request = withTools && typeof input === 'string' ? [{ role: 'user', content: input }] : input;
+    return modelInputTokens(request, options.instructions ?? '', options.tools);
+  };
   const sources = message.messages ?? [message];
   const retained = new Set(messages.map((source) => source.id));
   const imageSources = sources.filter((source) => retained.has(source.id ?? ''));
   const images = imageSources.flatMap((source) => source.images ?? []);
-  const selected = new Set(attachImages ? images.slice(-MAX_IMAGES_PER_SNAPSHOT) : []);
+  const candidates = new Set(attachImages ? images.slice(-MAX_IMAGES_PER_SNAPSHOT) : []);
+  const selected = new Map<IncomingImage, ResponseItem>();
+  if (candidates.size) {
+    // Budget labels and native image parts newest first, before starting any downloads.
+    const text = JSON.stringify({ ...envelope, additionalContext: background?.text });
+    let available = initialLimit - requestTokens([{ role: 'user', content: [{ type: 'input_text', text }] }]);
+    for (const source of [...imageSources].reverse()) {
+      for (const image of [...(source.images ?? [])].reverse()) {
+        if (!candidates.has(image)) {
+          continue;
+        }
+        const label = { type: 'input_text', text: JSON.stringify({
+          imageId: image.id, messageId: source.id, ...boundedSender(source, limits), timestamp: source.timestamp
+        }) };
+        const cost = modelInputTokens([label, { type: 'input_image', image_url: '', detail: 'auto' }], '');
+        if (cost <= available) {
+          selected.set(image, label);
+          available -= cost;
+        }
+      }
+    }
+  }
   const parts: Record<string, unknown>[] = [];
+  const attached: { attachment: { status: string }; cached: boolean }[] = [];
   let pending = false;
   for (const source of imageSources) {
     const attachments: { id: string; status: string }[] = [];
     for (const image of source.images ?? []) {
-      let status = attachImages ? 'omitted: snapshot image limit' : 'unavailable';
-      if (selected.has(image) || message.imageAccess) {
+      const label = selected.get(image);
+      let status = candidates.has(image) ? 'omitted: model input budget' : attachImages ? 'omitted: snapshot image limit' : 'unavailable';
+      let cached = false;
+      if (label || message.imageAccess) {
         signal?.throwIfAborted();
         try {
           const dataUrl = await loadTurnImage(message, image, signal);
@@ -187,15 +264,13 @@ async function buildInput(message: IncomingMessage, attachImages: boolean, attac
               try {
                 await message.imageAccess.save(source, image, dataUrl);
                 status = 'cached';
+                cached = true;
               } catch (error) {
                 console.warn(`[images] unable to cache ${image.id}:`, error);
               }
             }
-            if (selected.has(image)) {
-              parts.push({ type: 'input_text', text: JSON.stringify({
-                imageId: image.id, messageId: source.id, senderId: source.senderId,
-                senderName: boundedSenderName(source), timestamp: source.timestamp
-              }) });
+            if (label) {
+              parts.push(label);
               parts.push({ type: 'input_image', image_url: dataUrl, detail: 'auto' });
               status = 'attached';
             }
@@ -210,7 +285,11 @@ async function buildInput(message: IncomingMessage, attachImages: boolean, attac
           pending ||= selected.has(image);
         }
       }
-      attachments.push({ id: image.id, status });
+      const attachment = { id: image.id, status };
+      if (status === 'attached') {
+        attached.push({ attachment, cached });
+      }
+      attachments.push(attachment);
     }
     const normalized = messages.find((item) => item.id === (source.id ?? ''));
     if (normalized !== undefined) {
@@ -220,49 +299,18 @@ async function buildInput(message: IncomingMessage, attachImages: boolean, attac
   if (pending) {
     throw new PendingImagesError();
   }
-  // Admit newer videos first, reserving text, memory, instructions, tools, and ordinary images.
-  if (attachVideoFrames) {
-    let remaining = videoTokenBudget(message, options.instructions, options.tools, parts);
-    for (const source of [...imageSources].reverse()) {
-      const normalized = messages.find((item) => item.id === (source.id ?? ''));
-      if (source.video && normalized) {
-        const cost = videoFrameCost(source, source.video.id);
-        const metadataHeadroom = Math.max(0, CONVERSATION_TEXT_TOKENS - countTokens(JSON.stringify(messages)) - 256);
-        const maxFrames = Math.min(Math.floor(remaining / cost), Math.floor(metadataHeadroom / videoFrameReferenceCost(source.video.id)));
-        if (maxFrames < 1) {
-          normalized.video = { id: source.video.id, status: 'omitted: model input budget', samplingTruncated: true };
-          continue;
-        }
-        const video = await readConversationVideo(message, source.video.id, signal, undefined, {
-          maxVideoFramesPerMinute: options.maxVideoFramesPerMinute, maxFrames
-        });
-        normalized.video = {
-          id: source.video.id, status: video ? 'attached' : 'unavailable',
-          durationSeconds: video?.durationSeconds,
-          samplingTruncated: video?.samplingTruncated,
-          frames: video?.frames.map((frame) => ({ id: frame.id, videoTimestampSeconds: frame.videoTimestampSeconds }))
-        };
-        for (const frame of video?.frames ?? []) {
-          remaining -= cost;
-          parts.push({ type: 'input_text', text: JSON.stringify({
-            imageId: frame.id, messageId: source.id, senderId: source.senderId,
-            senderName: boundedSenderName(source), timestamp: source.timestamp,
-            videoId: source.video.id, videoTimestampSeconds: frame.videoTimestampSeconds
-          }) });
-          parts.push({ type: 'input_image', image_url: frame.dataUrl, detail: 'auto' });
-        }
-      }
-    }
-  }
   // Transcript text has a separate, shared allowance; newest source videos get priority.
   if (attachVideoFrames) {
     let remaining = VIDEO_TRANSCRIPT_TOKENS;
     for (const source of [...imageSources].reverse()) {
       const normalized = messages.find((item) => item.id === (source.id ?? ''));
-      if (!source.video || !normalized) {
+      if (!source.video || !normalized?.video) {
         continue;
       }
-      const video = normalized.video as Record<string, unknown>;
+      const video = normalized.video;
+      // Count the omission notice up front, even if the snapshot has no room for frames.
+      video.status = 'omitted: model input budget';
+      video.samplingTruncated = true;
       if (remaining < 256) {
         video.transcript = { status: 'omitted', reason: 'snapshot transcript budget; retrieve through read_video' };
         continue;
@@ -277,10 +325,9 @@ async function buildInput(message: IncomingMessage, attachImages: boolean, attac
   if (message.imageAccess) {
     try {
       cachedImages = (await message.imageAccess.list()).filter((image) => !currentImageIds.has(image.id)).map((image) => ({
-        ...image, senderId: boundedText(image.senderId, CONVERSATION_ID_TOKENS),
-        senderName: image.senderName ? boundedText(image.senderName, SENDER_NAME_TOKENS) : undefined
+        ...image, ...boundedSender(image, limits)
       }));
-      while (cachedImages.length > 0 && countTokens(JSON.stringify(cachedImages)) > CACHED_IMAGE_REFERENCE_TOKENS) {
+      while (cachedImages.length > 0 && countTokens(JSON.stringify(cachedImages)) > limits.cachedImageReferenceTokens) {
         cachedImages.shift();
       }
     } catch (error) {
@@ -292,10 +339,9 @@ async function buildInput(message: IncomingMessage, attachImages: boolean, attac
     const currentVideoIds = new Set(imageSources.flatMap((source) => source.video ? [source.video.id] : []));
     try {
       cachedVideos = (await message.videoAccess.list()).filter((video) => !currentVideoIds.has(video.id)).map((video) => ({
-        ...video, senderId: boundedText(video.senderId, CONVERSATION_ID_TOKENS),
-        senderName: video.senderName ? boundedText(video.senderName, SENDER_NAME_TOKENS) : undefined
+        ...video, ...boundedSender(video, limits)
       }));
-      while (cachedVideos.length > 0 && countTokens(JSON.stringify(cachedVideos)) > CACHED_VIDEO_REFERENCE_TOKENS) {
+      while (cachedVideos.length > 0 && countTokens(JSON.stringify(cachedVideos)) > limits.cachedVideoReferenceTokens) {
         cachedVideos.shift();
       }
     } catch (error) {
@@ -303,31 +349,94 @@ async function buildInput(message: IncomingMessage, attachImages: boolean, attac
     }
   }
   const conversation = {
-    channel: boundedText(message.channel ?? message.senderId, CONVERSATION_ID_TOKENS),
-    messages, currentTimestamp: new Date().toISOString(),
+    ...envelope,
     ...(cachedImages.length > 0 ? { cachedImages } : {}),
     ...(cachedVideos.length > 0 ? { cachedVideos } : {})
   };
   const conversationTokens = (): number => countTokens(JSON.stringify(conversation, (key, value: unknown) =>
     key === 'transcript' && isRecord(value) && value.status !== 'omitted' ? undefined : value));
-  while (cachedImages.length > 0 && conversationTokens() > CONVERSATION_TEXT_TOKENS) {
+  while (cachedImages.length > 0 && conversationTokens() > limits.conversationTextTokens) {
     cachedImages.shift();
   }
-  while (cachedVideos.length > 0 && conversationTokens() > CONVERSATION_TEXT_TOKENS) {
+  while (cachedVideos.length > 0 && conversationTokens() > limits.conversationTextTokens) {
     cachedVideos.shift();
   }
-  if (conversationTokens() > CONVERSATION_TEXT_TOKENS) {
+  // Attachment statuses and the conversation envelope can exceed a small metadata reserve.
+  if (!trimTextToFit(messages, () => conversationTokens() <= limits.conversationTextTokens)) {
     throw new Error('Conversation metadata exceeds the text input budget.');
   }
-  if (message.memory !== undefined && countTokens(JSON.stringify(message.memory)) > MAX_MEMORY_TOKEN_LIMIT) {
+  if (message.memory !== undefined && countTokens(JSON.stringify(message.memory)) > limits.maxMemoryTokenLimit) {
     throw new Error('Conversation memory exceeds the memory input budget.');
   }
-  const context = message.additionalContext?.trim();
-  const text = JSON.stringify({
-    ...conversation, memory: message.memory,
-    ...(context ? { additionalContext: boundedText(context, MESSAGER_CONTEXT_TOKENS) } : {})
-  });
-  return parts.length === 0 ? text : [{ role: 'user', content: [{ type: 'input_text', text }, ...parts] }];
+  const render = (memory?: ConversationMemory) => {
+    const text = JSON.stringify({ ...conversation, memory, additionalContext: background?.text });
+    return parts.length === 0 ? text : [{ role: 'user', content: [{ type: 'input_text', text }, ...parts] }];
+  };
+  // Measure the actual request including transcripts, memory, metadata and ordinary images.
+  // The snapshot's text allowance is a ceiling, so unused space can hold video frames.
+  if (attachVideoFrames && imageSources.some(source => source.video)) {
+    let remaining = initialLimit - requestTokens(render(message.memory));
+    for (const source of [...imageSources].reverse()) {
+      const normalized = messages.find((item) => item.id === (source.id ?? ''));
+      if (source.video && normalized?.video) {
+        const cost = videoFrameCost(source, source.video.id, limits);
+        const headerReserve = 64; // Duration, frame array and multipart request wrapper.
+        const metadataHeadroom = limits.conversationTextTokens - conversationTokens() - headerReserve;
+        const maxFrames = Math.min(Math.floor((remaining - headerReserve) / cost),
+          Math.floor(metadataHeadroom / videoFrameReferenceCost(source.video.id)));
+        if (maxFrames < 1) {
+          continue;
+        }
+        remaining -= headerReserve;
+        const video = await readConversationVideo(message, source.video.id, signal, undefined, {
+          maxVideoFramesPerMinute: options.maxVideoFramesPerMinute, maxFrames
+        });
+        normalized.video = {
+          ...normalized.video, status: video ? 'attached' : 'unavailable',
+          durationSeconds: video?.durationSeconds,
+          samplingTruncated: video?.samplingTruncated,
+          frames: video?.frames.map((frame) => ({ id: frame.id, videoTimestampSeconds: frame.videoTimestampSeconds }))
+        };
+        const sender = boundedSender(source, limits);
+        for (const frame of video?.frames ?? []) {
+          remaining -= cost;
+          parts.push({ type: 'input_text', text: JSON.stringify({
+            imageId: frame.id, messageId: source.id, ...sender, timestamp: source.timestamp,
+            videoId: source.video.id, videoTimestampSeconds: frame.videoTimestampSeconds
+          }) });
+          parts.push({ type: 'input_image', image_url: frame.dataUrl, detail: 'auto' });
+        }
+      }
+    }
+  }
+  // Include final attachment statuses, cached labels and transcript metadata in the last check.
+  const empty = message.memory ? { notes: [], replies: [] } : undefined;
+  const fitsRequest = () => requestTokens(render(empty)) <= initialLimit;
+  for (const { attachment, cached } of attached) {
+    if (fitsRequest()) {
+      break;
+    }
+    attachment.status = cached ? 'cached' : 'omitted: model input budget';
+    parts.splice(0, 2);
+  }
+  // The outer request escapes the snapshot JSON again, even with no memory.
+  // Keep the newest message ahead of optional background when space is tight.
+  const trimOrder = messages.slice(0, -1);
+  if (background) {
+    trimOrder.push(background);
+  }
+  // A future tool call can use less headroom. Only the hard cap can shorten the current message.
+  if (!trimTextToFit(trimOrder, fitsRequest) &&
+    !trimTextToFit(messages.slice(-1), () => requestTokens(render(empty)) <= limits.modelInputTokens)) {
+    throw new Error('Conversation metadata and instructions exceed the model input budget.');
+  }
+  if (!message.memory || (!message.memory.notes.length && !message.memory.replies.length)) {
+    return render(message.memory);
+  }
+  // A large persona, tool schema or attachment can consume more than the startup reserve.
+  // Limit only this request's view. Compaction remains responsible for persistent history.
+  const memory = fittingMemory(message.memory, candidate => requestTokens(render(candidate)) <= initialLimit);
+  return render(memory);
 }
 
 /** Uses native Responses API image parts, including during tool round trips. */

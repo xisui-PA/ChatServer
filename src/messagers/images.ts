@@ -5,7 +5,7 @@ import { MediaUnavailableError } from './media';
 export class ImageUnavailableError extends MediaUnavailableError {}
 
 /** Accepts actual image bytes, independently of the transport's declared format. */
-export function imageDataUrl(data: string): string {
+export function decodeImage(data: string): { bytes: Buffer; mimeType: string } {
   if (!data || data.length > MAX_ENCODED_IMAGE_BYTES || data.length % 4 !== 0 ||
     !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
     throw new Error(`Image must contain valid base64 data no larger than ${MAX_IMAGE_BYTES / (1024 * 1024)} MiB.`);
@@ -27,5 +27,11 @@ export function imageDataUrl(data: string): string {
   } else {
     throw new Error('Only PNG, JPEG, GIF, and WebP image inputs are supported.');
   }
+  return { bytes, mimeType };
+}
+
+/** Builds a data URL using the validated image's actual format. */
+export function imageDataUrl(data: string): string {
+  const { mimeType } = decodeImage(data);
   return `data:${mimeType};base64,${data}`;
 }

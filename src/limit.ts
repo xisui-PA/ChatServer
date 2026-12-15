@@ -2,18 +2,17 @@
 
 // Model input and conversation snapshots.
 /**
- * Budget calculations with the current values:
+ * Low mode baseline. See context-limits.ts for startup presets:
  * - Recent-message JSON: CONVERSATION_TEXT_TOKENS - CONVERSATION_METADATA_TOKENS
  *   = 8,000 - 1,500 = 6,500 tokens; the snapshot including metadata gets 8,000.
  * - Combined text allowance: CONVERSATION_TEXT_TOKENS + MESSAGER_CONTEXT_TOKENS
- *   + MAX_MEMORY_TOKEN_LIMIT = 8,000 + 2,000 + 16,000 = 26,000 tokens.
- *   With the default memory limit: 8,000 + 2,000 + 1,000 = 11,000 tokens.
+ *   + DEFAULT_MEMORY_TOKEN_LIMIT = 8,000 + 2,000 + 1,000 = 11,000 tokens.
  * Metadata is already included in CONVERSATION_TEXT_TOKENS; do not add it again.
  * Actual memory uses messager.memoryTokenLimit; context and memory may be absent.
  * Video transcript text has a separate 2,000-token allowance per initial input.
  * These sums exclude video transcripts, instructions, tool definitions/results, image estimates, and
  * wrapping serialization overhead. The complete input must fit MODEL_INPUT_TOKENS
- * (64,000 tokens), checked separately for each model request.
+ * or the lower configured limit, checked separately for each model request.
  */
 /** Text budget for the recent-message snapshot and its metadata. */
 export const CONVERSATION_TEXT_TOKENS = 8_000;
@@ -31,8 +30,10 @@ export const CONVERSATION_ID_TOKENS = 100;
 export const SENDER_NAME_TOKENS = 100;
 /** Separate token budget for the optional messager context file. */
 export const MESSAGER_CONTEXT_TOKENS = 2_000;
-/** Total application input budget, including instructions, tools, and images. */
-export const MODEL_INPUT_TOKENS = 64_000;
+/** Shared request ceiling, leaving 200k beyond xhigh's 800k combined text allowance. */
+export const MODEL_INPUT_TOKENS = 1_000_000;
+/** Baseline allowance for instructions, tool definitions and JSON wrapping when sizing memory. */
+export const MODEL_REQUEST_OVERHEAD_TOKENS = 4_096;
 /** Maximum retained tokens from one tool result. */
 export const TOOL_RESULT_TOKENS = 8_000;
 /** Estimated input tokens reserved per image, independent of provider billing. */
@@ -50,13 +51,15 @@ export const DEFAULT_MEMORY_TOKEN_LIMIT = 1_000;
 /** Smallest configurable memory budget, allowing room for entry metadata. */
 export const MIN_MEMORY_TOKEN_LIMIT = 100;
 /** Largest configurable memory budget and memory input allowance. */
-export const MAX_MEMORY_TOKEN_LIMIT = 16_000;
+export const MAX_MEMORY_TOKEN_LIMIT = 760_000;
 /** Memory lifetime measured from the earliest original source. */
 export const MEMORY_RETENTION_MS = 3 * 24 * 60 * 60 * 1_000;
 /** Interval between cleanup passes over inactive memory files. */
 export const MEMORY_CLEANUP_INTERVAL_MS = 60 * 60 * 1_000;
-/** Maximum memory file size accepted from disk. */
-export const MAX_MEMORY_FILE_BYTES = 256 * 1_024;
+/** Minimum delay after a failed summary before retrying that conversation. */
+export const MEMORY_COMPACTION_RETRY_MS = 60_000;
+/** Keep the original 256 KiB per 16,000 tokens of space for serialized memory. */
+export const MAX_MEMORY_FILE_BYTES = Math.round(MAX_MEMORY_TOKEN_LIMIT * (256 * 1_024 / 16_000) / 1_000) * 1_000;
 /** Maximum retained text tokens in a single memory note. */
 export const MEMORY_NOTE_TOKENS = 300;
 /** Maximum characters accepted in a model-proposed memory note. */
@@ -71,10 +74,12 @@ export const MAX_MEMORY_SOURCE_IDS = 64;
 export const MAX_MEMORY_ID_CHARS = 1_024;
 
 // Images, video frames, voice input, and local media conversion.
-/** Default maximum generated image width in pixels. */
-export const DEFAULT_IMAGE_WIDTH_LIMIT = 1024;
-/** Default maximum generated image height in pixels. */
-export const DEFAULT_IMAGE_HEIGHT_LIMIT = 1024;
+/** Maximum generated image dimensions in pixels, selected at startup. */
+export const DEFAULT_IMAGE_SIZE = {
+  low: { width: 1920, height: 1088 },
+  high: { width: 2560, height: 1440 },
+  xhigh: { width: 3840, height: 2160 }
+} as const;
 /** Daily image generation allowance shared by a messager's conversations. */
 export const DEFAULT_DAILY_IMAGE_GEN_LIMIT = 10;
 /** Maximum decoded bytes in one received image. */
@@ -217,8 +222,6 @@ export const MAX_WEB_REDIRECTS = 5;
 export const MAX_READ_URL_CHARS = 2_048;
 /** Maximum readable characters extracted from one web page. */
 export const MAX_WEB_TEXT_CHARS = 20_000;
-/** Text-length threshold for marking a page as possibly truncated. */
-export const WEB_TRUNCATION_THRESHOLD_CHARS = MAX_WEB_TEXT_CHARS - 100;
 /** Maximum HTML nodes visited during traversal or text extraction. */
 export const MAX_HTML_NODES = 100_000;
 /** Maximum characters retained in a web page title. */

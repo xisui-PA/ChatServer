@@ -9,6 +9,39 @@
       "type": "string",
       "description": "Location of this JSON schema for editor validation and completion."
     },
+    "tokenUsageMode": {
+      "type": "string",
+      "enum": ["low", "high", "xhigh"],
+      "default": "high",
+      "description": "Startup preset for combined snapshot, messager context and default memory tokens. Low uses 11,000 and three-day memory. High uses 200,000 and xhigh uses 800,000 with persistent text compacted at 95% of its memory budget. Media expires after three days in every mode."
+    },
+    "contextLimits": {
+      "type": "object",
+      "description": "Conversation metadata must fit in the snapshot. The input cap limits preset memory after reserving snapshot, context, transcripts and request overhead. Explicit global and pipeline memory budgets must fit.",
+      "additionalProperties": false,
+      "properties": {
+        "conversationTextTokens": { "type": "integer", "minimum": 9, "maximum": 32000 },
+        "conversationMetadataTokens": { "type": "integer", "minimum": 9, "maximum": 6000 },
+        "messageTextTokens": { "type": "integer", "minimum": 9, "maximum": 8000 },
+        "minMessageTextTokens": { "type": "integer", "minimum": 9, "maximum": 2000 },
+        "conversationIdTokens": { "type": "integer", "minimum": 9, "maximum": 100 },
+        "senderNameTokens": { "type": "integer", "minimum": 9, "maximum": 100 },
+        "messagerContextTokens": { "type": "integer", "minimum": 9, "maximum": 8000 },
+        "memoryTokenLimit": { "type": "integer", "minimum": 100, "maximum": 760000 },
+        "memoryNoteTokens": { "type": "integer", "minimum": 9, "maximum": 2000 },
+        "maxMemoryNoteChars": { "type": "integer", "minimum": 9, "maximum": 12000 },
+        "toolResultTokens": { "type": "integer", "minimum": 9, "maximum": 16000 },
+        "maxToolOutputChars": { "type": "integer", "minimum": 9, "maximum": 64000 },
+        "maxWebTextChars": { "type": "integer", "minimum": 9, "maximum": 40000 },
+        "maxWebTitleChars": { "type": "integer", "minimum": 9, "maximum": 500 },
+        "maxSearchSnippetChars": { "type": "integer", "minimum": 9, "maximum": 1000 },
+        "maxSearchTitleChars": { "type": "integer", "minimum": 9, "maximum": 300 },
+        "cachedImageReferenceTokens": { "type": "integer", "minimum": 9, "maximum": 4000 },
+        "cachedVideoReferenceTokens": { "type": "integer", "minimum": 9, "maximum": 4000 },
+        "modelInputTokens": { "type": "integer", "minimum": 6215, "maximum": 1000000, "default": 1000000, "description": "Must cover the configured snapshot and messager context, 2,000 video transcript tokens, 4,096 request overhead tokens and at least 100 memory tokens." },
+        "maxMemoryTokenLimit": { "type": "integer", "minimum": 100, "maximum": 760000 }
+      }
+    },
     "chats": {
       "type": "array",
       "description": "Chat pipelines served by this process. An empty array runs no adapters.",
@@ -143,9 +176,8 @@
         "memoryTokenLimit": {
           "type": "integer",
           "minimum": 100,
-          "maximum": 16000,
-          "default": 1000,
-          "description": "Per-conversation token budget for this pipeline's memory notes and confirmed replies, including their compact JSON metadata. Oldest entries are removed first; three-day retention still applies."
+          "maximum": 760000,
+          "description": "Exact per-conversation token budget for notes and confirmed replies including JSON metadata. Defaults to 1,000 / 180,000 / 760,000 for low / high / xhigh. Both maxMemoryTokenLimit and available model input space can lower the ceiling."
         },
         "persona": {
           "description": "Optional replier identity, tone, and style as a nonempty string with one or more sentences; newlines are preserved. Omit for the default helpful assistant. Applies only to the replier; output-format and reply-length requirements still apply.",
@@ -211,15 +243,13 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 16384,
-          "default": 1024,
-          "description": "Maximum generated image width in pixels. Combined with imageHeightLimit as the requested hosted-tool size unless a smaller concrete size is set in apiTools. The provider must support the requested dimensions. PNG output is required."
+          "description": "Maximum generated image width in pixels. Defaults to 1920 in low, 2560 in high (default), and 3840 in xhigh. The tool uses automatic sizing unless apiTools specifies a size within both limits. JPEG and PNG results up to 5 MiB are accepted."
         },
         "imageHeightLimit": {
           "type": "integer",
           "minimum": 1,
           "maximum": 16384,
-          "default": 1024,
-          "description": "Maximum generated image height in pixels. Combined with imageWidthLimit as the requested hosted-tool size unless a smaller concrete size is set in apiTools. The provider must support the requested dimensions. PNG output is required."
+          "description": "Maximum generated image height in pixels. Defaults to 1088 in low, 1440 in high (default), and 2160 in xhigh. The tool uses automatic sizing unless apiTools specifies a size within both limits. JPEG and PNG results up to 5 MiB are accepted."
         },
         "dailyImageGenLimit": {
           "type": "integer",

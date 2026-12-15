@@ -2,6 +2,7 @@ import path from 'node:path';
 import { ChatServer } from './server';
 import { ChatServerOptions, ConfigError, LoadedConfig, loadConfig } from './config';
 import { getDefaultConfigDir } from './config-dir';
+import { resolveContextLimits } from './context-limits';
 
 /**
  * Options accepted by the `chatserver` executable.
@@ -135,12 +136,13 @@ async function main(): Promise<void> {
   }
 
   if (cli.printConfig) {
+    const { mode, ...contextLimits } = resolveContextLimits(config.values.tokenUsageMode, config.values.contextLimits);
     console.log(
       JSON.stringify(
         {
           configPath: config.configPath,
           configDir,
-          config: config.values
+          config: { ...config.values, tokenUsageMode: mode, contextLimits }
         },
         null,
         2

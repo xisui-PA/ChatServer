@@ -107,7 +107,7 @@ async function buildVideoInput(
     return undefined;
   }
   const rate = options.maxVideoFramesPerMinute ?? MAX_VIDEO_FRAMES_PER_MINUTE;
-  const maxFrames = options.maxFrames ?? Math.floor(videoTokenBudget(message) / videoFrameCost(source, videoId));
+  const maxFrames = options.maxFrames ?? Math.floor(videoTokenBudget(message) / videoFrameCost(source, videoId, message.contextLimits));
   if (maxFrames === 0) {
     return undefined;
   }

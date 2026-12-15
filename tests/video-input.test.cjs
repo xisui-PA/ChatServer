@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const childProcess = require('node:child_process');
 const limits = require('../src/limit');
+const { resolveContextLimits } = require('../src/context-limits');
 const { videoFrameTimestamps, extractVideoFrames, loadVideoFrames } = require('../src/models/video-frames');
 const { createConversationInput } = require('../src/models/conversation-input');
 const { PendingMediaError } = require('../src/models/pending-media');
@@ -370,12 +371,21 @@ test('native tool round trips carry timestamped video frames inside function_cal
       : [{ type: 'message', content: [{ type: 'output_text', text: answer }] }]
     }));
   });
-  const model = (await ModelRegistry.load('/unused', ['fixture/model'])).get('fixture/model');
-  await new ModelReplier(model, [new ReadVideoTool()]).replyTo({ ...source(), imageAccess }, 'optional');
+  const contextLimits = resolveContextLimits('low', { conversationIdTokens: 9, senderNameTokens: 9 });
+  const model = (await ModelRegistry.load('/unused', ['fixture/model'], contextLimits)).get('fixture/model');
+  const message = { ...source(), imageAccess, contextLimits, senderId: 'alice_1234567890'.repeat(6), senderName: 'Alice '.repeat(30) };
+  await new ModelReplier(model, [new ReadVideoTool()]).replyTo(message, 'optional');
   assert.ok(!JSON.stringify(requests[0].input).includes('data:image'));
   const output = requests[1].input.find(item => item.type === 'function_call_output');
   assert.equal(output.output.at(-1).image_url, dataUrl);
   const label = JSON.parse(output.output.at(-2).text);
+  const header = JSON.parse(output.output[0].text).result;
+  const original = JSON.parse(requests[0].input[0].content).messages[0];
+  for (const field of ['senderId', 'senderName']) {
+    assert.notEqual(original[field], message[field]);
+    assert.equal(label[field], original[field]);
+    assert.equal(header[field], original[field]);
+  }
   assert.equal(label.videoId, 'video:1');
   assert.equal(label.videoTimestampSeconds, 0);
   assert.equal(requests[1].input.filter(item => item.role === 'user').length, 1);
@@ -686,14 +696,46 @@ test('pending video attempts survive rebuilt snapshots and changing frame budget
   assert.equal(downloads, limits.MAX_MEDIA_ATTEMPTS);
 });
 
+const limitedContext = resolveContextLimits('low', { modelInputTokens: 64000 });
+
+test('video frames use actual snapshot space and the same bounded sender labels as attached images', async t => {
+  const runs = decoder(t, { duration: '15' });
+  const contextLimits = resolveContextLimits('high', { modelInputTokens: 64000, conversationIdTokens: 9, senderNameTokens: 9 });
+  const memory = { notes: Array.from({ length: 34 }, (_, i) => ({
+    id: 'note:' + i, kind: 'fact', text: ' word'.repeat(1000), sourceTimestamp: new Date(i).toISOString()
+  })), replies: [] };
+  const message = { ...source(), senderId: 'alice_1234567890'.repeat(6), senderName: 'Alice '.repeat(30),
+    images: [{ id: 'photo', load: async () => dataUrl }], contextLimits, memory };
+  const tools = [{ type: 'function', name: 'calculate' }];
+  const instructions = ' instruction'.repeat(2200);
+  const input = await createConversationInput(message, undefined, { tools, instructions });
+  assert.ok(modelInputTokens(input, instructions, tools) <= 56000);
+  const parts = input[0].content;
+  const prompt = JSON.parse(parts[0].text);
+  assert.deepEqual(prompt.memory, memory);
+  const [snapshot] = prompt.messages;
+  assert.equal(snapshot.video.status, 'attached');
+  assert.equal(snapshot.video.transcript.status, 'disabled');
+  assert.equal(snapshot.video.frames.length, 1);
+  const labels = parts.slice(1).filter(part => part.type === 'input_text').map(part => JSON.parse(part.text));
+  assert.deepEqual(labels.map(label => label.imageId), ['photo', snapshot.video.frames[0].id]);
+  for (const field of ['senderId', 'senderName']) {
+    assert.ok(countTokens(snapshot[field]) <= 9);
+    for (const label of labels) assert.equal(label[field], snapshot[field]);
+  }
+  const { videoFrameCost } = require('../src/models/video-budget');
+  assert.equal(videoFrameCost(message, message.video.id, contextLimits), videoFrameCost(snapshot, message.video.id, contextLimits));
+  await cleaned(runs);
+});
+
 test('long videos use fewer samples across the clip and fit the real initial model input budget', async t => {
   const runs = decoder(t, { duration: '600' });
   const instructions = 'Inspect the video carefully. '.repeat(200);
-  const message = { ...source(), memory: { notes: [], replies: [] }, additionalContext: 'Background context. '.repeat(100) };
+  const message = { ...source(), contextLimits: limitedContext, memory: { notes: [], replies: [] }, additionalContext: 'Background context. '.repeat(100) };
   const input = await createConversationInput(message, undefined, { instructions, maxVideoFramesPerMinute: 4 });
   const frames = input[0].content.filter(part => part.type === 'input_image');
   assert.ok(frames.length > 0 && frames.length < 40);
-  assertInputBudget(input, instructions);
+  assertInputBudget(input, instructions, [], limitedContext.modelInputTokens);
   const metadata = JSON.parse(input[0].content[0].text).messages[0].video;
   assert.equal(metadata.samplingTruncated, true);
   assert.equal(metadata.frames[0].videoTimestampSeconds, 0);
@@ -712,14 +754,14 @@ test('the model runtime supplies remaining tool image headroom so long video res
   const requests = [];
   t.mock.method(globalThis, 'fetch', async (_url, options) => {
     const body = JSON.parse(options.body);
-    assert.ok(modelInputTokens(body.input, body.instructions ?? '', body.tools ?? []) <= limits.MODEL_INPUT_TOKENS);
+    assert.ok(modelInputTokens(body.input, body.instructions ?? '', body.tools ?? []) <= limitedContext.modelInputTokens);
     requests.push(body);
     return json({ output: requests.length === 1
       ? [{ type: 'function_call', call_id: 'video-budget', name: 'read_video', arguments: '{"videoId":"video:1","content":"frames"}' }]
       : [{ type: 'message', content: [{ type: 'output_text', text: 'Video inspected.' }] }]
     });
   });
-  const model = (await ModelRegistry.load('/unused', ['fixture/model'])).get('fixture/model');
+  const model = (await ModelRegistry.load('/unused', ['fixture/model'], limitedContext)).get('fixture/model');
   const reply = await model.generate('Existing context. '.repeat(6000), 'Inspect the video.', undefined, { localTools: [new ReadVideoTool(source())] });
   assert.equal(reply, 'Video inspected.');
   const output = requests[1].input.find(item => item.type === 'function_call_output');
@@ -761,7 +803,7 @@ test('a timestamp follow-up fits after default video attachments even below the 
   const requests = [];
   t.mock.method(globalThis, 'fetch', async (_url, options) => {
     const body = JSON.parse(options.body);
-    assertInputBudget(body.input, body.instructions, body.tools);
+    assertInputBudget(body.input, body.instructions, body.tools, limitedContext.modelInputTokens);
     requests.push(body);
     if (requests.length > 1) return json({ output: [{ type: 'message', content: [{ type: 'output_text', text: answer }] }] });
     const call = { type: 'function_call', call_id: 'specific-frame', name: 'read_video',
@@ -772,14 +814,14 @@ test('a timestamp follow-up fits after default video attachments even below the 
     while (low < high) {
       const middle = Math.ceil((low + high) / 2);
       reasoning.summary[0].text = 'Inspect. '.repeat(middle);
-      if (modelInputTokens([...body.input, reasoning, call], body.instructions, body.tools) <= limits.MODEL_INPUT_TOKENS - 3500) low = middle;
+      if (modelInputTokens([...body.input, reasoning, call], body.instructions, body.tools) <= limitedContext.modelInputTokens - 3500) low = middle;
       else high = middle - 1;
     }
     reasoning.summary[0].text = 'Inspect. '.repeat(low);
     return json({ output: [reasoning, call] });
   });
-  const model = (await ModelRegistry.load('/unused', ['fixture/model'])).get('fixture/model');
-  await new ModelReplier(model, [new ReadVideoTool()]).replyTo({ ...source(), imageAccess: await cache(t) }, 'optional');
+  const model = (await ModelRegistry.load('/unused', ['fixture/model'], limitedContext)).get('fixture/model');
+  await new ModelReplier(model, [new ReadVideoTool()]).replyTo({ ...source(), contextLimits: limitedContext, imageAccess: await cache(t) }, 'optional');
   assert.equal(requests.length, 2);
   assert.ok(requests[0].input[0].content.filter(part => part.type === 'input_image').length > 1);
   const output = requests[1].input.find(item => item.type === 'function_call_output');

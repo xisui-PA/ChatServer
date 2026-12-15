@@ -1,4 +1,5 @@
-import { MAX_HTML_NODES, MAX_WEB_TEXT_CHARS, MAX_WEB_TITLE_CHARS } from '../limit';
+import { LOW_CONTEXT } from '../context-limits';
+import { MAX_HTML_NODES, MAX_WEB_TEXT_CHARS } from '../limit';
 import { parseDocument } from 'htmlparser2';
 
 export type HtmlNode = ReturnType<typeof parseDocument>['children'][number];
@@ -57,7 +58,7 @@ export function htmlText(root: HtmlNode, limit = MAX_WEB_TEXT_CHARS): string {
 }
 
 /** Parses an HTML page into a title and bounded article/main/body text. */
-export function readableHtml(html: string): { title: string; text: string } {
+export function readableHtml(html: string, limits = LOW_CONTEXT): { title: string; text: string } {
   const document = parseDocument(html);
   let title = '';
   let article: HtmlNode | undefined;
@@ -66,7 +67,7 @@ export function readableHtml(html: string): { title: string; text: string } {
   for (const node of walkHtml(document)) {
     if ('name' in node) {
       if (node.name === 'title') {
-        title = htmlText(node, MAX_WEB_TITLE_CHARS);
+        title = htmlText(node, limits.maxWebTitleChars);
       } else if (node.name === 'article' && article === undefined) {
         article = node;
       } else if (node.name === 'main' && main === undefined) {
@@ -76,5 +77,5 @@ export function readableHtml(html: string): { title: string; text: string } {
       }
     }
   }
-  return { title, text: htmlText(article ?? main ?? body ?? document) };
+  return { title, text: htmlText(article ?? main ?? body ?? document, limits.maxWebTextChars) };
 }

@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
+const { resolveContextLimits } = require('../src/context-limits');
 const { ModelRegistry } = require('../src/models/runtime');
 const modelStore = require('../src/models/model-store');
 const credentials = require('../src/models/credentials');
@@ -9,6 +10,8 @@ const { ModelReplier } = require('../src/repliers/model');
 const { ModelFilter } = require('../src/filters/model');
 const { FilterOutcome } = require('../src/filters/interface');
 const { countTokens } = require('../src/models/tokens');
+const { createConversationInput } = require('../src/models/conversation-input');
+const { modelInputTokens } = require('../src/models/input-budget');
 const { ChatServer } = require('../src/server');
 const { registerMessager } = require('../src/messagers/registry');
 
@@ -18,7 +21,7 @@ const reply = JSON.stringify({ reply: true, text: 'An update.', memoryUpdates: {
 const textItem = (text, annotations = []) => ({ type: 'message', content: [{ type: 'output_text', text, annotations }] });
 const functionCall = (id) => ({ type: 'function_call', call_id: id, name: 'calculate', arguments: '{}' });
 
-async function fixture(t, respond, timeoutMs = 1000) {
+async function fixture(t, respond, timeoutMs = 1000, limits) {
   t.mock.method(modelStore, 'loadModels', async () => ({ version: 1, providers: [{
     provider: 'fixture', baseUrl: 'http://fixture.local/v1', timeoutMs, models: [{ id: 'model', name: 'model' }]
   }] }));
@@ -31,7 +34,7 @@ async function fixture(t, respond, timeoutMs = 1000) {
     const output = await respond(request, requests.length, options.signal);
     return new Response(JSON.stringify(output), { status: 200 });
   });
-  const model = (await ModelRegistry.load('/unused', ['fixture/model'])).get('fixture/model');
+  const model = (await ModelRegistry.load('/unused', ['fixture/model'], limits)).get('fixture/model');
   let localCalls = 0;
   const localTool = {
     definition: { type: 'function', name: 'calculate', description: 'Fixture',
@@ -40,6 +43,41 @@ async function fixture(t, respond, timeoutMs = 1000) {
   };
   return { model, requests, fetch, localTool, localCalls: () => localCalls };
 }
+
+test('a near-full 32k conversation leaves room for a local calculation and its result', async t => {
+  const limits = resolveContextLimits('high', { modelInputTokens: 32000 });
+  const f = await fixture(t, (_request, round) => ({
+    output: round === 1 ? [functionCall('calc')] : [textItem('42')]
+  }), 5000, limits);
+  const messages = Array.from({ length: 4 }, (_, i) => ({ id: 'm' + i, senderId: 'a', text: ' hello'.repeat(3150),
+    images: [{ id: 'i' + i, load: async () => 'data:image/png;base64,aaaa' }] }));
+  const memory = { replies: [], notes: Array.from({ length: 125 }, (_, i) => ({
+    id: 'n' + i, kind: 'fact', sourceTimestamp: new Date(i).toISOString(), text: 'Ada likes tea.'
+  })) };
+  const instructions = ' text'.repeat(3207);
+  const input = await createConversationInput({ ...messages.at(-1), contextLimits: limits, messages, memory,
+    additionalContext: ' test'.repeat(3880) }, undefined, { instructions, tools: [f.localTool.definition] });
+  assert.equal(await f.model.generate(input, instructions, undefined, { localTools: [f.localTool] }), '42');
+  assert.equal(f.requests.length, 2);
+  assert.ok(f.requests[1].input.some(item => item.type === 'function_call_output' && item.call_id === 'calc'));
+  for (const request of f.requests) {
+    assert.ok(modelInputTokens(request.input, request.instructions, request.tools) <= 32000);
+  }
+  assert.equal(memory.notes.length, 125);
+});
+
+test('the tool fallback fits when even its explanatory notice would exceed the cap', async t => {
+  const limits = resolveContextLimits('high', { modelInputTokens: 32000 });
+  const f = await fixture(t, (_request, round) => ({
+    output: round === 1 ? [functionCall('calc')] : [textItem('Done')]
+  }), 5000, limits);
+  const input = [{ role: 'user', content: 'Start' }];
+  input[0].content += ' text'.repeat(32000 - modelInputTokens(input, 'Try', [f.localTool.definition]));
+  assert.equal(modelInputTokens(input, 'Try', [f.localTool.definition]), 32000);
+  assert.equal(await f.model.generate(input, 'Try', undefined, { localTools: [f.localTool] }), 'Done');
+  assert.deepEqual(f.requests[1].input, input);
+  assert.equal(f.requests[1].tool_choice, 'none');
+});
 
 test('both empty tool lists omit tools and hosted-only requests forward definitions', async (t) => {
   const f = await fixture(t, () => ({ output: [textItem('Done')] }));
@@ -127,7 +165,8 @@ test('hosted responses requiring client execution or approval fail explicitly', 
 });
 
 test('hosted definitions count toward the input budget before making a request', async (t) => {
-  const f = await fixture(t, () => assert.fail('No request expected'));
+  const limits = resolveContextLimits('low', { modelInputTokens: 64000 });
+  const f = await fixture(t, () => assert.fail('No request expected'), 1000, limits);
   await assert.rejects(f.model.generate('Hi', 'Answer', undefined, {
     apiTools: [{ type: 'web_search', description: 'tool options '.repeat(70000) }]
   }), /input exceeds/);

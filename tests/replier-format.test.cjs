@@ -3,6 +3,7 @@ const { test } = require('node:test');
 const { ModelReplier } = require('../src/repliers/model');
 const { FilterOutcome } = require('../src/filters/interface');
 const { limitReplyText } = require('../src/repliers/limits');
+const { resolveContextLimits } = require('../src/context-limits');
 
 const message = { id: 'message:1', text: 'Hello', senderId: 'sender', channel: 'chat' };
 const validReply = { reply: true, text: 'Hello!', memoryUpdates: { notes: [], forget: [] } };
@@ -22,11 +23,51 @@ const malformed = [
   ['missing memory', JSON.stringify({ reply: true, text: 'Hello!' })],
   ['null memory', json({ memoryUpdates: null })],
   ['missing memory arrays', json({ memoryUpdates: {} })],
+  ['missing forget array in low mode', json({ memoryUpdates: { notes: [] } })],
   ['invalid forget ID', json({ memoryUpdates: { notes: [], forget: [1] } })],
   ['invalid note', json({ memoryUpdates: { notes: [{ kind: 'summary|fact', text: 'Hello', sourceIds: ['message:1'] }], forget: [] } })],
   ['missing note sources', json({ memoryUpdates: { notes: [{ kind: 'summary', text: 'Hello', sourceIds: [] }], forget: [] } })],
   ['invalid memory on silent reply', json({ reply: false, text: '', memoryUpdates: {} })]
 ];
+
+for (const mode of ['high', 'xhigh']) {
+  const limits = resolveContextLimits(mode);
+  const replier = model => new ModelReplier(model, [], undefined, limits.memoryTokenLimit, false, [], undefined, undefined, limits);
+  test(`${mode} accepts notes alone without repair and preserves explicit removal IDs`, async () => {
+    const notes = [{ kind: 'fact', text: 'Likes tea.', sourceIds: [message.id] }];
+    const responses = [
+      json({ memoryUpdates: { notes } }),
+      json({ reply: false, text: '', memoryUpdates: { notes: [] } }),
+      json({ memoryUpdates: { notes: [], forget: ['note:old'] } })
+    ];
+    const model = replier({ generate: async (_, instructions) => {
+      assert.match(instructions, /"memoryUpdates":\{"notes":\[\]\}/);
+      assert.match(instructions, /memoryUpdates\.forget is optional/);
+      return responses.shift();
+    } });
+    const run = () => model.replyTo(message, FilterOutcome.Optional);
+    assert.deepEqual((await run()).memoryUpdates, { notes, forget: [] });
+    assert.deepEqual(await run(), { memoryUpdates: { notes: [], forget: [] } });
+    assert.deepEqual((await run()).memoryUpdates, { notes: [], forget: ['note:old'] });
+    assert.equal(responses.length, 0);
+  });
+
+  test(`${mode} rejects invalid updates and accepts notes-only repairs`, async t => {
+    t.mock.method(console, 'warn', () => {});
+    for (const invalid of [{ notes: [], forget: null }, { notes: [], forget: [1] }, {}]) {
+      const calls = [];
+      const model = replier({ generate: async (_, instructions) => {
+        calls.push(instructions);
+        return json({ memoryUpdates: calls.length === 1 ? invalid : { notes: [] } });
+      } });
+      const result = await model.replyTo(message, FilterOutcome.Optional);
+      assert.equal(calls.length, 2);
+      assert.match(calls[1], /"memoryUpdates":\{"notes":\[\]\}/);
+      assert.match(calls[1], /memoryUpdates\.forget is optional/);
+      assert.deepEqual(result.memoryUpdates, { notes: [], forget: [] });
+    }
+  });
+}
 
 for (const [name, output] of malformed) {
   test(`${name} is logged and repaired once without tools`, async (t) => {
