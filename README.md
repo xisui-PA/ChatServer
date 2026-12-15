@@ -338,9 +338,11 @@ is generated, further local-tool rounds and model retries cannot generate anothe
 for that reply. When quota is exhausted, image generation is removed from the
 request and text replies remain available. WeChat image delivery stages the JPEG or PNG with
 `POST /v1/accounts/{account}/uploads`, then sends
-`{ "kind": "image", "threadId": ..., "sourceId": ... }` to `POST /sends` with a
-fresh `Idempotency-Key`, following the
-[v2 media contract](https://github.com/thisnick/agent-wechat/blob/0f4ad16e4a245e3f8a57c0b8b800d304cb425c85/docs/src/content/docs/use/media.mdx).
+`{ "kind": "image", "threadId": ..., "sourceId": ..., "imageQuality": "original" }`
+to `POST /sends` with a fresh `Idempotency-Key`. Every image send requires an
+agent-wechat version that supports [original image quality](https://thisnick.github.io/agent-wechat/use/quality/).
+Recipients can open the full-resolution image. The daemon preserves JPEG bytes
+and converts PNGs to full-resolution JPEGs.
 The v2 API has no combined image/text send, so a caption is delivered as its own
 text message after the images. Delivery is confirmed by the media job's `job.updated`
 event over the adapter's existing event stream; an uncertain send is never

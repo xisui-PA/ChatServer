@@ -337,7 +337,7 @@ test('ambiguous provider failures consume quota across retries; explicit request
   assert.ok(await rejected.reserve());
 });
 
-test('WeChat stages image bytes, sends them separately, and respects direct routing', async (t) => {
+test('WeChat requests original quality for direct and group images and sends captions separately', async (t) => {
   const uploads = [];
   const sends = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -367,9 +367,9 @@ test('WeChat stages image bytes, sends them separately, and respects direct rout
   await transport.reply(message, { text: '', images: [jpegImage] });
   // The v2 API has no combined image/text send, so the caption is a separate text send.
   assert.deepEqual(sends, [
-    { kind: 'image', threadId: message.senderId, sourceId: 'source-1' },
+    { kind: 'image', threadId: message.senderId, sourceId: 'source-1', imageQuality: 'original' },
     { threadId: message.senderId, text: 'A cat.' },
-    { kind: 'image', threadId: message.channel, sourceId: 'source-2' }
+    { kind: 'image', threadId: message.channel, sourceId: 'source-2', imageQuality: 'original' }
   ]);
   assert.deepEqual(uploads.map(item => [item.name, item.type]),
     [['generated.png', 'image/png'], ['generated.jpg', 'image/jpeg']]);

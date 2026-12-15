@@ -1512,8 +1512,10 @@ export class WechatMessagerAdapter implements MessagerAdapter {
       const sourceId = await this.upload(accountPath, media, operationSignal);
       this.requireActiveAccount(message);
       operationSignal.throwIfAborted();
-      const result = await this.request(`${accountPath}/sends`,
-        { kind, threadId: destination, sourceId }, operationSignal, { 'Idempotency-Key': randomUUID() });
+      const result = await this.request(`${accountPath}/sends`, {
+        kind, threadId: destination, sourceId,
+        ...(kind === 'image' ? { imageQuality: 'original' } : {})
+      }, operationSignal, { 'Idempotency-Key': randomUUID() });
       const job = this.parseMediaJob(result, account, destination);
       return {
         id: job.id,
