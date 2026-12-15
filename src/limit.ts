@@ -166,9 +166,9 @@ export const MODEL_DISCOVERY_TIMEOUT_MS = 10_000;
 /** Maximum choices printed when guided setup also accepts a custom value. */
 export const MAX_SETUP_CHOICES = 30;
 /** Minimum random delay before a reply slot becomes available. */
-export const MIN_REPLY_DELAY_MS = 60_000;
+export const MIN_REPLY_DELAY_MS = 30_000;
 /** Inclusive maximum random delay before a reply slot becomes available. */
-export const MAX_REPLY_DELAY_MS = 180_000;
+export const MAX_REPLY_DELAY_MS = 120_000;
 /** Maximum deferred conversation retries for pending media. */
 export const MAX_PENDING_MEDIA_RETRIES = 2;
 /** Initial delay for pending-media retries; doubles on each retry. */
