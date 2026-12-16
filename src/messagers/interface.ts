@@ -71,12 +71,26 @@ export interface IncomingVideo {
   load(signal?: AbortSignal): Promise<VideoLoadResult>;
 }
 
+/** Excerpt carried by a reply. Its author and text are separate from the new comment. */
+export interface MessageQuote {
+  state: 'embedded' | 'missing' | 'unsupported' | 'recalled';
+  type?: string;
+  senderId?: string;
+  senderName?: string;
+  isSelf?: boolean;
+  text?: string;
+  imageId?: string;
+}
+
 /** One source message in a conversation, with its original author and time. */
 export interface ConversationMessage {
   /** Stable ID used by memory notes to cite this source message. */
   id?: string;
   /** Message text. */
   text: string;
+  quote?: MessageQuote;
+  /** Adapter-owned address of this message, never included in model input. */
+  quoteTarget?: { threadId: string; messageId: string; serverId: string };
   /** Adapter-specific identifier for the sender (connection, user, etc.). */
   senderId: string;
   /** Optional display name for conversational context; never an authorization key. */
@@ -123,6 +137,8 @@ export interface IncomingMessage extends ConversationMessage {
 export interface OutgoingMessage {
   /** Message text to deliver. */
   text: string;
+  /** Snapshot message selected for a native quoted text reply. */
+  quoteMessageId?: string;
   /** Model-selected voice output; text is the spoken transcript and memory record. */
   voice?: boolean;
   /** Synthesized and padded speech, attached by the server before delivery. */

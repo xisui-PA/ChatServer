@@ -49,14 +49,14 @@ for (const saveNote of [true, false]) {
     if (saveNote) {
       const [filename] = await fs.readdir(path.join(f.directory, 'conversations'));
       const memory = JSON.parse(await fs.readFile(path.join(f.directory, 'conversations', filename), 'utf8'));
-      assert.equal(memory.notes[0].text, noteText);
+      assert.equal(memory.notes[0][3], noteText);
       assert.deepEqual(memory.replies, []);
     }
     await f.server.receiveMessage(f.chat, source(2));
     await f.process();
     assert.deepEqual(f.inputs[1].messages.map(message => message.id), ['message:2']);
     if (saveNote) {
-      assert.equal(f.inputs[1].memory.notes[0].text, noteText);
+      assert.equal(f.inputs[1].memory.notes[0][3], noteText);
     }
   });
 }
@@ -90,7 +90,7 @@ test('messages arriving during a silent turn are processed separately with updat
   await f.server.receiveMessage(f.chat, source(1));
   await f.process();
   assert.deepEqual(f.inputs.map(input => input.messages.map(message => message.id)), [['message:1'], ['message:2']]);
-  assert.equal(f.inputs[1].memory.notes[0].text, noteText);
+  assert.equal(f.inputs[1].memory.notes[0][3], noteText);
   assert.equal(f.server.conversations.size, 0);
   assert.equal(f.server.pending.size, 0);
 });

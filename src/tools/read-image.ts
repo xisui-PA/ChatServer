@@ -16,7 +16,8 @@ export class ReadImageTool implements Tool {
     strict: true
   };
 
-  public constructor(private readonly access?: ConversationImageAccess, private readonly message?: IncomingMessage) {}
+  public constructor(private readonly access?: ConversationImageAccess, private readonly message?: IncomingMessage,
+    private readonly onSource?: (messageId: string) => void) {}
 
   public async execute(args: unknown, signal?: AbortSignal): Promise<ToolImageResult> {
     const imageId = stringArgument(toolArguments(args, ['imageId']), 'imageId', MAX_MEMORY_ID_CHARS);
@@ -31,6 +32,7 @@ export class ReadImageTool implements Tool {
     if (!image) {
       throw new Error('Image is unavailable or expired. Ask for it again if visual inspection is needed.');
     }
+    this.onSource?.(image.messageId);
     return new ToolImageResult([image]);
   }
 }

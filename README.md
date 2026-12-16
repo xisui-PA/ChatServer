@@ -181,8 +181,20 @@ This example keeps the high preset with a smaller input cap and custom memory.
 }
 ```
 
-Notes and confirmed replies share one file per conversation. The budget counts
-their compact JSON including metadata, excluding indentation and the file version.
+Notes and confirmed replies share one JSON file per conversation. Before starting
+chat adapters, ChatServer automatically migrates version 1 files to version 2
+using atomic replacement. It logs and skips invalid files. Version 2 stores
+compact rows with millisecond timestamps and records the expiry policy and any
+common reply channel once per file. Media caches are separate.
+
+The memory budget counts the compact JSON supplied to the model, including
+metadata. The model sees UTC times to the second and short note and reply IDs
+for the current request. ChatServer maps those IDs back to the stored entries
+when applying updates. Only visible note IDs can be forgotten. A note can cite
+visible memory entries, messages in the fitted snapshot, and source messages
+for accessible cached media. Successful image and video lookups also make the
+returned message IDs available for citation in that generation. Invalid
+citations discard just that proposed note.
 The replier sends only new notes in `memoryUpdates.notes`. In high and xhigh
 modes it can omit `memoryUpdates.forget` unless a note was explicitly retracted
 or contradicted. Low mode requires both arrays, even when empty.
@@ -438,12 +450,42 @@ For example, replace the quick start's empty `filters` with:
 one sender ID per line or comma-separated, with `#` comments. Changes reload
 without restarting. Use `options.file` for a different file or `options.senderIds`
 for an inline list. Ignored messages are removed before models see them.
+When a reply quotes an ignored sender, ChatServer keeps the new comment and
+removes the quoted excerpt and image, including copies in adapter metadata,
+if the quoted sender ID is available. Cache lookups check exact sender IDs
+before shortening labels for the model. Ignoring either the person who posted
+a quote or its original author hides the quoted image. These checks also apply
+to cached video, frames and transcripts. While an ignore list is active,
+legacy images missing the posting identity and videos with truncated sender
+IDs stay hidden until the original message restores the missing information.
+Filtering does not delete cached media or extend its lifetime.
 
 Model filters return `allowed`, `denied`, or `optional`. The first decisive result
 wins; if all abstain, the replier decides. Errors fail closed. Filter models have
 thinking disabled (`reasoning.effort: none`); choose a provider that supports that
 setting. With visual lookup enabled for the pipeline, model filters can use
 `read_image` and, for retained videos, `read_video`; they receive no other local or hosted tools.
+
+### WeChat quoted replies
+
+ChatServer passes [incoming quotes](https://thisnick.github.io/agent-wechat/how-it-works/message-types/#quotes)
+to model filters and the replier as a separate `quote` object alongside the
+sender's comment. It includes the quoted author, message type and availability.
+Embedded text, link details and readable summary fields share one excerpt
+budget. When space is tight, ChatServer shortens excerpts before dropping
+earlier comments and gives newer excerpts priority. Quoted images use the
+reply's own media route and the usual image
+limits. If the quoted sender ID is missing, the image label uses `unknown`
+and keeps any supplied display name. Missing or recalled content stays hidden.
+ChatServer does not fetch older messages to reconstruct a quote.
+
+The replier can set `quoteMessageId` to one visible message ID marked
+`canQuote: true`. The adapter resolves that ID to the original WeChat message
+and server IDs for a [native quoted reply](https://thisnick.github.io/agent-wechat/use/send/#quote-a-message)
+in the same chat. Invalid selections are ignored. Quotes apply to text and
+separately sent image captions. Voice and image-only sends remain unchanged.
+If the daemon rejects a quoted send, ChatServer logs the failure without
+automatically resending the message.
 
 ## Models
 

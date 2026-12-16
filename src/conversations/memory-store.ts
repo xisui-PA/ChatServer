@@ -8,18 +8,15 @@ import {
   MEMORY_RETENTION_MS,
   MIN_MEMORY_TOKEN_LIMIT
 } from '../limit';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { ConversationMessage, OutgoingMessage } from '../messagers/interface';
 import { countTokens, limitTextTokens } from '../models/tokens';
 import { ConversationMemory, MemoryNote, MemoryNoteKind, MemoryUpdates, SentReply } from './interface';
 import { compactionBatch, fittingMemory, timestamp } from './memory-budget';
+import { expandMemoryFile, memoryTokens, serializeMemoryFile } from './memory-format';
 import { isBoolean, isRecord, isString } from '../type-guards';
-
-interface MemoryFile extends ConversationMemory {
-  version: 1;
-}
 
 export type MemoryCompactor = (older: ConversationMemory, summaryTokens: number) => Promise<string>;
 
@@ -40,10 +37,12 @@ function imageIds(value: unknown): readonly string[] | undefined {
 }
 
 /** Parses only supported fields; expiry is always derived from source time. */
-function parseFile(value: unknown): ConversationMemory {
-  if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.notes) || !Array.isArray(value.replies)) {
-    throw new Error('Expected a version 1 conversation memory file.');
+export function parseMemoryFile(raw: unknown): ConversationMemory {
+  const value = expandMemoryFile(raw);
+  if (!isRecord(value) || (value.version !== 1 && value.version !== 2) || !Array.isArray(value.notes) || !Array.isArray(value.replies)) {
+    throw new Error('Expected a version 1 or 2 conversation memory file.');
   }
+  const expiring = value.version === 2 && value.expiring === true;
   const notes = value.notes.map((note: unknown): MemoryNote => {
     if (!isRecord(note) || !isString(note.id) || note.id.length > MAX_MEMORY_ID_CHARS ||
       !isString(note.kind) || !['summary', 'fact', 'question', 'inference'].includes(note.kind) ||
@@ -55,7 +54,7 @@ function parseFile(value: unknown): ConversationMemory {
       kind: note.kind as MemoryNoteKind,
       text: note.text,
       sourceTimestamp: note.sourceTimestamp,
-      ...(note.expiresAt !== undefined ? { expiresAt: new Date(Date.parse(note.sourceTimestamp) + MEMORY_RETENTION_MS).toISOString() } : {})
+      ...(expiring || note.expiresAt !== undefined ? { expiresAt: new Date(Date.parse(note.sourceTimestamp) + MEMORY_RETENTION_MS).toISOString() } : {})
     };
   });
   const replies = value.replies.map((reply: unknown): SentReply => {
@@ -70,7 +69,7 @@ function parseFile(value: unknown): ConversationMemory {
       text: reply.text,
       ...(reply.imageIds !== undefined ? { imageIds: imageIds(reply.imageIds) } : {}),
       sentAt: reply.sentAt,
-      ...(reply.expiresAt !== undefined ? { expiresAt: new Date(Date.parse(reply.sentAt) + MEMORY_RETENTION_MS).toISOString() } : {}),
+      ...(expiring || reply.expiresAt !== undefined ? { expiresAt: new Date(Date.parse(reply.sentAt) + MEMORY_RETENTION_MS).toISOString() } : {}),
       channel: reply.channel,
       direct: reply.direct
     };
@@ -102,7 +101,7 @@ function prune(memory: ConversationMemory, now: number, expiring: boolean, token
   const notes = retain(memory.notes);
   const replies = retain(memory.replies);
   return tokenLimit === undefined ? { notes, replies } :
-    fittingMemory({ notes, replies }, candidate => countTokens(JSON.stringify(candidate)) <= tokenLimit);
+    fittingMemory({ notes, replies }, candidate => memoryTokens(candidate) <= tokenLimit);
 }
 
 /** Owns per-conversation memory files and serializes pruning with atomic writes. */
@@ -125,7 +124,7 @@ export class ConversationMemoryStore {
     }
     const memory = prune(input, now, false);
     const threshold = Math.ceil(limit * 0.95);
-    if (!compact || now < (this.compactionRetryAt.get(filePath) ?? 0) || countTokens(JSON.stringify(memory)) < threshold) {
+    if (!compact || now < (this.compactionRetryAt.get(filePath) ?? 0) || memoryTokens(memory) < threshold) {
       return memory;
     }
     const recent = prune(memory, now, false, Math.floor(limit / 2));
@@ -135,11 +134,11 @@ export class ConversationMemoryStore {
     };
     const earliest = Math.min(...[older.notes[0], older.replies[0]].filter(Boolean).map(timestamp));
     const summary: MemoryNote = {
-      id: `note:${randomUUID()}`, kind: 'summary', sourceTimestamp: new Date(earliest).toISOString(), text: ''
+      id: `note:${randomBytes(9).toString('base64url')}`, kind: 'summary', sourceTimestamp: new Date(earliest).toISOString(), text: ''
     };
     const result = { notes: [summary, ...recent.notes], replies: recent.replies };
     // For very small explicit limits, reserve room for the summary's own metadata first.
-    if (countTokens(JSON.stringify(result)) + 8 >= threshold) {
+    if (memoryTokens(result) + 8 >= threshold) {
       older.notes = [...memory.notes];
       older.replies = [...memory.replies];
       result.notes = [summary];
@@ -148,7 +147,7 @@ export class ConversationMemoryStore {
     // A history summary covers many turns and needs more room than a single proposed note.
     const summaryLimit = this.limits.mode === 'high' ? 8_000 : 16_000;
     const budget = Math.max(1, Math.min(summaryLimit, Math.floor(limit / 4),
-      threshold - countTokens(JSON.stringify(result)) - 8));
+      threshold - memoryTokens(result) - 8));
     try {
       // A smaller input cap after restart can leave more history than a single request can fit.
       const { batch, remainder } = compactionBatch(older, budget, this.limits.modelInputTokens);
@@ -159,7 +158,7 @@ export class ConversationMemoryStore {
         throw new Error('Empty memory summary.');
       }
       summary.text = text;
-      if (countTokens(text) > budget || countTokens(JSON.stringify(result)) >= threshold) {
+      if (countTokens(text) > budget || memoryTokens(result) >= threshold) {
         throw new Error('Memory summary exceeds the available budget.');
       }
       result.notes = [summary, ...remainder.notes, ...result.notes.slice(1)].sort((a, b) => timestamp(a) - timestamp(b));
@@ -180,7 +179,7 @@ export class ConversationMemoryStore {
     }
   }
 
-  /** Prunes inactive conversations too, including those not seen since restart. */
+  /** Migrate all legacy files before any adapter starts, including inactive conversations. */
   public async start(): Promise<void> {
     await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
     await this.cleanup();
@@ -249,7 +248,7 @@ export class ConversationMemoryStore {
         // Repeated snapshots cannot refresh an identical note's original age.
         const originalTime = Math.min(sourceTime, duplicate ? Date.parse(duplicate.sourceTimestamp) : sourceTime);
         const note: MemoryNote = {
-          id: duplicate?.id ?? `note:${randomUUID()}`,
+          id: duplicate?.id ?? `note:${randomBytes(9).toString('base64url')}`,
           kind: proposal.kind,
           text,
           sourceTimestamp: new Date(originalTime).toISOString(),
@@ -274,7 +273,7 @@ export class ConversationMemoryStore {
       const expiring = this.limits.mode === 'low';
       const memory = prune(await this.read(filePath), now, expiring, expiring ? tokenLimit : undefined);
       const sent: SentReply = {
-        id: `reply:${randomUUID()}`,
+        id: `reply:${randomBytes(9).toString('base64url')}`,
         text: reply.images?.length ? `[Generated ${reply.images.length} image(s)]${reply.text ? ` ${reply.text}` : ''}` : reply.text,
         ...(reply.imageIds !== undefined ? { imageIds: imageIds(reply.imageIds) } : {}),
         sentAt: new Date(now).toISOString(),
@@ -309,15 +308,20 @@ export class ConversationMemoryStore {
   }
 
   private async read(filePath: string): Promise<ConversationMemory> {
+    return (await this.readVersioned(filePath)).memory;
+  }
+
+  private async readVersioned(filePath: string): Promise<{ memory: ConversationMemory; legacy: boolean }> {
     try {
       const stat = await fs.stat(filePath);
       if (stat.size > MAX_MEMORY_FILE_BYTES) {
         throw new Error(`Conversation memory file exceeds ${MAX_MEMORY_FILE_BYTES} bytes.`);
       }
-      return parseFile(JSON.parse(await fs.readFile(filePath, 'utf8')) as unknown);
+      const raw: unknown = JSON.parse(await fs.readFile(filePath, 'utf8'));
+      return { memory: parseMemoryFile(raw), legacy: isRecord(raw) && raw.version === 1 };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        return { notes: [], replies: [] };
+        return { memory: { notes: [], replies: [] }, legacy: false };
       }
       throw error;
     }
@@ -330,8 +334,7 @@ export class ConversationMemoryStore {
       return;
     }
     const temporary = `${filePath}.${randomUUID()}.tmp`;
-    const payload: MemoryFile = { version: 1, ...memory };
-    const json = `${JSON.stringify(payload, null, 2)}\n`;
+    const json = serializeMemoryFile(memory, this.limits.mode === 'low');
     if (Buffer.byteLength(json) > MAX_MEMORY_FILE_BYTES) {
       throw new Error('Conversation memory exceeds the file size limit.');
     }
@@ -343,30 +346,38 @@ export class ConversationMemoryStore {
     }
   }
 
+  /** Port legacy histories in the same pass as retention, without an extra directory scan. */
+  private async migrateAndPruneFile(filePath: string, now: number): Promise<void> {
+    const { memory: previous, legacy } = await this.readVersioned(filePath);
+    const expiring = this.limits.mode === 'low';
+    if (!expiring && !previous.notes.some(note => note.expiresAt) && !previous.replies.some(reply => reply.expiresAt)) {
+      if (legacy) {
+        await this.write(filePath, previous);
+      }
+      return;
+    }
+    // Hashed filenames do not reveal their pipeline before the first turn.
+    // Preserve larger memories at startup and enforce the owning limit on load.
+    const limit = expiring ? this.tokenLimits.get(filePath) ?? this.limits.maxMemoryTokenLimit : undefined;
+    const memory = prune(previous, now, expiring, limit);
+    if (legacy || (memory.notes.length === 0 && memory.replies.length === 0) ||
+      JSON.stringify(memory) !== JSON.stringify(previous)) {
+      await this.write(filePath, memory);
+    }
+  }
+
   private cleanup(): Promise<void> {
     return this.run(async () => {
-      const expiring = this.limits.mode === 'low';
       const now = Date.now();
       const entries = await fs.readdir(this.directory, { withFileTypes: true });
       for (const entry of entries) {
         if (entry.isFile() && /^[a-f0-9]{64}\.json$/.test(entry.name)) {
           const filePath = path.join(this.directory, entry.name);
           try {
-            const previous = await this.read(filePath);
-            if (!expiring && !previous.notes.some(note => note.expiresAt) && !previous.replies.some(reply => reply.expiresAt)) {
-              continue;
-            }
-            // Hashed filenames do not reveal their pipeline before the first turn.
-            // Preserve larger memories at startup; enforce the owning limit on load.
-            const limit = expiring ? this.tokenLimits.get(filePath) ?? this.limits.maxMemoryTokenLimit : undefined;
-            const memory = prune(previous, now, expiring, limit);
-            if ((memory.notes.length === 0 && memory.replies.length === 0) ||
-              JSON.stringify(memory) !== JSON.stringify(previous)) {
-              await this.write(filePath, memory);
-            }
+            await this.migrateAndPruneFile(filePath, now);
           } catch (error) {
             // Preserve malformed files for inspection; one bad file cannot stop startup.
-            console.warn(`[memory] unable to prune ${filePath}:`, error);
+            console.warn(`[memory] unable to migrate or prune ${filePath}:`, error);
           }
         }
       }

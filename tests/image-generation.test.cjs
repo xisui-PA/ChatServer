@@ -364,12 +364,14 @@ test('WeChat requests original quality for direct and group images and sends cap
   });
   const transport = adapter();
   await transport.reply(message, { text: 'A cat.', images: [image], direct: true });
-  await transport.reply(message, { text: '', images: [jpegImage] });
+  const quoted = { ...message, quoteTarget: { threadId: message.channel, messageId: '1', serverId: '999' } };
+  await transport.reply(quoted, { text: 'Here it is.', images: [jpegImage], quoteMessageId: message.id });
   // The v2 API has no combined image/text send, so the caption is a separate text send.
   assert.deepEqual(sends, [
     { kind: 'image', threadId: message.senderId, sourceId: 'source-1', imageQuality: 'original' },
     { threadId: message.senderId, text: 'A cat.' },
-    { kind: 'image', threadId: message.channel, sourceId: 'source-2', imageQuality: 'original' }
+    { kind: 'image', threadId: message.channel, sourceId: 'source-2', imageQuality: 'original' },
+    { threadId: message.channel, text: 'Here it is.', quote: { messageId: '1', serverId: '999' } }
   ]);
   assert.deepEqual(uploads.map(item => [item.name, item.type]),
     [['generated.png', 'image/png'], ['generated.jpg', 'image/jpeg']]);
@@ -644,12 +646,12 @@ test('confirmed memory links older generated images after their labels leave the
   const memory = await restarted.memory.load('conversation', 4000);
   const snapshot = JSON.parse(await createConversationInput({ ...message, text: 'Describe the first cat.', imageAccess: access, memory }));
   assert.equal(snapshot.memory.replies.length, 12);
-  const first = snapshot.memory.replies[0];
-  assert.equal(first.text, '[Generated 1 image(s)] Cat 0.');
-  assert.equal(first.imageIds.length, 1);
-  assert.ok(!snapshot.cachedImages.some(image => image.id === first.imageIds[0]));
+  const [, , caption, { imageIds }] = snapshot.memory.replies[0];
+  assert.equal(caption, '[Generated 1 image(s)] Cat 0.');
+  assert.equal(imageIds.length, 1);
+  assert.ok(!snapshot.cachedImages.some(image => image.id === imageIds[0]));
   const result = await new ToolRunner([new ReadImageTool(access)])
-    .execute('read_image', JSON.stringify({ imageId: first.imageIds[0] }));
+    .execute('read_image', JSON.stringify({ imageId: imageIds[0] }));
   assert.equal(result.images[0].dataUrl, `data:image/png;base64,${png.toString('base64')}`);
   assert.equal(result.images[0].deliveryStatus, 'sent');
   assert.equal(sends, 12);

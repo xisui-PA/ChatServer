@@ -7,7 +7,8 @@ const { loadConfig } = require('../src/config');
 const { LOW_CONTEXT, resolveContextLimits, CONTEXT_MAXIMUMS } = require('../src/context-limits');
 const { ChatServer } = require('../src/server');
 const { registerMessager } = require('../src/messagers/registry');
-const { ConversationMemoryStore } = require('../src/conversations/memory-store');
+const { ConversationMemoryStore, parseMemoryFile } = require('../src/conversations/memory-store');
+const { memoryTokens, modelMemory } = require('../src/conversations/memory-format');
 const { createConversationInput } = require('../src/models/conversation-input');
 const { countTokens } = require('../src/models/tokens');
 const { assertInputBudget, modelInputTokens } = require('../src/models/input-budget');
@@ -75,12 +76,12 @@ test('high and xhigh retain a large conversation without taking space from curre
     id: 'note:' + i, kind: 'fact', text, sourceTimestamp: '2026-01-01T00:00:00.000Z'
   }));
   const memory = { notes, replies: [] };
-  assert.ok(countTokens(JSON.stringify(memory)) > 100000);
+  assert.ok(memoryTokens(memory) > 100000);
   for (const mode of ['high', 'xhigh']) {
     const contextLimits = resolveContextLimits(mode);
     const input = await createConversationInput({ senderId: 'alice', text: 'What did we decide?', memory, contextLimits });
     const prompt = JSON.parse(input);
-    assert.deepEqual(prompt.memory, memory);
+    assert.deepEqual(prompt.memory, modelMemory(memory));
     assert.equal(prompt.messages[0].text, 'What did we decide?');
     assertInputBudget(input, 'Reply to Alice.', [], contextLimits.modelInputTokens);
   }
@@ -152,16 +153,16 @@ test('a reduced input cap compacts existing history in bounded batches without d
   t.after(() => restarted.close());
   const batches = [];
   const compact = async older => {
-    assertInputBudget(JSON.stringify(older), 'Summarize.', [], 64000);
+    assertInputBudget(JSON.stringify(modelMemory(older)), 'Summarize.', [], 64000);
     batches.push(older);
     return 'Summary of earlier turns.';
   };
   const view = await restarted.load('key', limits.memoryTokenLimit, compact);
   assert.equal(batches.length, 1);
-  assert.ok(countTokens(JSON.stringify(view)) <= limits.memoryTokenLimit);
+  assert.ok(memoryTokens(view) <= limits.memoryTokenLimit);
   assert.equal(view.notes.at(-1).id, before.notes.at(-1).id);
   const [file] = await fs.readdir(path.join(dir, 'conversations'));
-  const saved = JSON.parse(await fs.readFile(path.join(dir, 'conversations', file), 'utf8'));
+  const saved = parseMemoryFile(JSON.parse(await fs.readFile(path.join(dir, 'conversations', file), 'utf8')));
   assert.equal(saved.notes[0].kind, 'summary');
   assert.deepEqual([...batches[0].notes, ...saved.notes.slice(1)], before.notes);
   const after = await restarted.load('key', limits.memoryTokenLimit, compact);
@@ -184,13 +185,13 @@ test('a reduced cap counts the actual compaction prompt and preserves the suffix
   await store.recordReply('test', { text: 'Keep this reply.', channel: 'chat', direct: false });
   const [file] = await fs.readdir(path.join(dir, 'conversations'));
   const filename = path.join(dir, 'conversations', file);
-  const read = async () => JSON.parse(await fs.readFile(filename, 'utf8'));
+  const read = async () => parseMemoryFile(JSON.parse(await fs.readFile(filename, 'utf8')));
   const saved = await read();
-  const seed = async note => fs.writeFile(filename, JSON.stringify({ ...saved, notes: [note] }));
+  const seed = async note => fs.writeFile(filename, JSON.stringify({ version: 1, ...saved, notes: [note] }));
   const calls = [];
   const compact = async (batch, budget) => {
     calls.push(batch);
-    assertInputBudget(JSON.stringify(batch), summaryInstructions(budget), [], limits.modelInputTokens);
+    assertInputBudget(JSON.stringify(modelMemory(batch)), summaryInstructions(budget), [], limits.modelInputTokens);
     return 'Condensed history.';
   };
   await seed(original);
@@ -211,7 +212,7 @@ test('a reduced cap counts the actual compaction prompt and preserves the suffix
   for (let i = 0; i < 5; i++) {
     const previous = calls.length;
     await reduced.load('test', smaller.memoryTokenLimit, async (batch, budget) => {
-      assertInputBudget(JSON.stringify(batch), summaryInstructions(budget), [], smaller.modelInputTokens);
+      assertInputBudget(JSON.stringify(modelMemory(batch)), summaryInstructions(budget), [], smaller.modelInputTokens);
       return compact(batch, budget);
     });
     assert.equal(calls.length, previous + 1);
@@ -237,7 +238,7 @@ test('compaction keeps confirmed replies and independently fitting notes whole a
   const reply = { id: 'r1', text: 'I do not authorize this. ' + ' More details.'.repeat(51),
     sentAt: '2026-01-02T00:00:00Z', imageIds: ['img'] };
   const older = { notes: [old], replies: [reply] };
-  old.text = ' fact'.repeat(9000 - modelInputTokens(JSON.stringify(older), instructions) + 90);
+  old.text = ' fact'.repeat(9000 - modelInputTokens(JSON.stringify(modelMemory(older)), instructions) + 90);
   const original = structuredClone(older);
   const result = compactionBatch(older, 226, 9000);
   assert.deepEqual(result.batch, { notes: [old], replies: [] });
@@ -278,7 +279,7 @@ test('a four-image snapshot keeps the newest attachments that fit even without m
 test('large tool definitions and media reduce only the memory sent in the current request', async () => {
   const contextLimits = resolveContextLimits('high', { modelInputTokens: 64000 });
   const memory = { notes: Array.from({ length: 36 }, (_, i) => ({
-    id: 'n' + i, kind: 'fact', sourceTimestamp: new Date(i).toISOString(), text: ' fact'.repeat(950)
+    id: 'n' + i, kind: 'fact', sourceTimestamp: new Date(i).toISOString(), text: i + ' fact'.repeat(950)
   })), replies: [] };
   const tools = [{ type: 'function', description: ' description'.repeat(24000) }];
   const message = { contextLimits, memory, id: 'm', senderId: 'a', text: 'What happened?',
@@ -288,7 +289,7 @@ test('large tool definitions and media reduce only the memory sent in the curren
   const data = JSON.parse(input[0].content[0].text);
   assert.equal(data.messages[0].text, message.text);
   assert.ok(data.memory.notes.length > 0 && data.memory.notes.length < memory.notes.length);
-  assert.equal(data.memory.notes.at(-1).id, 'n35');
+  assert.equal(data.memory.notes.at(-1)[3], memory.notes.at(-1).text);
   assert.equal(memory.notes.length, 36);
 });
 
@@ -456,7 +457,7 @@ test('compaction starts at exactly 95%, keeps recent replies, and retries failed
   await store.update('k', { notes: [note], forget: [] }, [{ id: 'm', timestamp }]);
   await store.recordReply('k', { text: 'Newest reply' });
   const before = await store.load('k');
-  const used = countTokens(JSON.stringify(before));
+  const used = memoryTokens(before);
   const limit = Math.floor(used / 0.95);
   assert.equal(Math.ceil(limit * 0.95), used);
   let calls = 0;
@@ -482,7 +483,7 @@ test('compaction starts at exactly 95%, keeps recent replies, and retries failed
   assert.equal(after.notes[0].kind, 'summary');
   assert.equal(after.notes[0].sourceTimestamp, timestamp);
   assert.deepEqual(after.replies, before.replies);
-  assert.ok(countTokens(JSON.stringify(after)) < limit * 0.95);
+  assert.ok(memoryTokens(after) < limit * 0.95);
   assert.deepEqual(await store.load('k', limit, compact), after);
   assert.equal(calls, 1);
 });

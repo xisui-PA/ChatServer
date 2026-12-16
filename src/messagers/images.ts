@@ -1,5 +1,13 @@
 import { MAX_ENCODED_IMAGE_BYTES, MAX_IMAGE_BYTES } from '../limit';
 import { MediaUnavailableError } from './media';
+import type { ConversationMessage, IncomingImage } from './interface';
+
+/** The comment owns the media route. The quoted author supplied the image. */
+export function imageAuthor(source: ConversationMessage, image: IncomingImage): Pick<ConversationMessage, 'senderId' | 'senderName'> {
+  const quote = source.quote;
+  return quote?.imageId === image.id
+    ? { senderId: quote.senderId ?? 'unknown', senderName: quote.senderName } : source;
+}
 
 /** A terminal media failure that should not be retried. */
 export class ImageUnavailableError extends MediaUnavailableError {}

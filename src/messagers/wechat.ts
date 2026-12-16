@@ -17,7 +17,7 @@ import {
   WECHAT_SEND_CANCEL_TIMEOUT_MS,
   WECHAT_SEND_TIMEOUT_MS
 } from '../limit';
-import { AudioFile, AudioLoadResult, ImageLoadResult, IncomingMessage, IncomingVideo, MessageHandler, MessagerAdapter, MessagerStatus, OutgoingMessage, VideoLoadResult, VideoSource } from './interface';
+import { AudioFile, AudioLoadResult, ImageLoadResult, IncomingMessage, IncomingVideo, MessageHandler, MessageQuote, MessagerAdapter, MessagerStatus, OutgoingMessage, VideoLoadResult, VideoSource } from './interface';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ImageUnavailableError, imageDataUrl } from './images';
@@ -100,6 +100,8 @@ interface SseFrame {
 /** NativeMessage fields used by this adapter; other fields are ignored. */
 interface NativeMessage {
   id: string;
+  serverId?: string;
+  quote?: MessageQuote;
   accountId: string;
   threadId: string;
   senderId: string | null;
@@ -147,8 +149,8 @@ const IMAGE_VARIANTS = ['original', 'standard', 'thumbnail'];
 const VOICE_VARIANTS = ['normal', 'encoded'];
 const EVENT_CURSOR_PATTERN = /^(0|[1-9][0-9]{0,18})$/;
 
-/** Trims one optional name field; blank values never win. */
-function trimmedName(value: unknown): string | undefined {
+/** Trims an optional text field, treating blank values as absent. */
+function trimmedText(value: unknown): string | undefined {
   return isString(value) ? value.trim() || undefined : undefined;
 }
 
@@ -222,6 +224,71 @@ function parsePage(value: unknown, label: string): NativePage {
   };
 }
 
+/** Merge readable quote fields under the existing quote text budget. Never forward raw card metadata. */
+function quoteText(value: Record<string, unknown>): string | undefined {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  function append(field: unknown): void {
+    const text = trimmedText(field);
+    if (text && !seen.has(text)) {
+      parts.push(text);
+      seen.add(text);
+      for (const line of text.split('\n')) {
+        seen.add(line.trim());
+      }
+    }
+  }
+  append(value.embeddedText);
+  if (isRecord(value.embeddedLink)) {
+    append(value.embeddedLink.title);
+    append(value.embeddedLink.description);
+    append(value.embeddedLink.url);
+  }
+  // Summaries can wrap a card or a list of entries. Only include display fields.
+  function summaryFields(summary: unknown, depth: number): void {
+    if (depth > 4) {
+      return;
+    }
+    if (Array.isArray(summary)) {
+      for (const entry of summary) {
+        summaryFields(entry, depth + 1);
+      }
+    } else if (isRecord(summary)) {
+      for (const [key, field] of Object.entries(summary)) {
+        if (isRecord(field) || Array.isArray(field)) {
+          summaryFields(field, depth + 1);
+        } else if (/^(title|description|summary|text|content|body|name|displayName|nickname|organization|label|appName|url|address|remark|comment)$/i.test(key)) {
+          append(field);
+        }
+      }
+    }
+  }
+  summaryFields(value.embeddedSummary, 0);
+  return parts.join('\n') || undefined;
+}
+
+/** Only the excerpt embedded in the reply is available, including for older originals. */
+function parseQuote(value: unknown, imageId?: string): MessageQuote | undefined {
+  if (!isRecord(value) || !isNumber(value.type) || !Number.isSafeInteger(value.type)) {
+    return undefined;
+  }
+  const types: Record<number, string> = {
+    1: 'text', 3: 'image', 34: 'voice', 42: 'contact', 43: 'video', 47: 'sticker', 48: 'location', 49: 'app'
+  };
+  const apps: Record<number, string> = { 5: 'link', 6: 'file', 19: 'history', 57: 'reply' };
+  const type = value.type === 49 && isNumber(value.appMessageType) ? apps[value.appMessageType] ?? 'app' : types[value.type];
+  const author = {
+    type, senderId: trimmedText(value.senderId), senderName: trimmedText(value.senderName),
+    isSelf: value.direction === 'outgoing' ? true : value.direction === 'incoming' ? false : undefined
+  };
+  if (value.state === 'recalled' || value.state === 'unsupported' || value.state === 'missing') {
+    return { ...author, state: value.state };
+  }
+  const text = quoteText(value);
+  const embeddedImage = value.embeddedImage === true ? imageId : undefined;
+  return { ...author, state: text || embeddedImage ? 'embedded' : 'missing', text, imageId: embeddedImage };
+}
+
 /** Parses the readable fields of one saved message. */
 function parseMessage(value: unknown, account: string, threadId: string): NativeMessage {
   if (!isRecord(value) || !isString(value.id) || !value.id ||
@@ -236,8 +303,13 @@ function parseMessage(value: unknown, account: string, threadId: string): Native
   if (value.createdAt !== null && !Number.isFinite(Date.parse(value.createdAt))) {
     throw new Error('Unexpected WeChat message time.');
   }
+  const appReply = value.type === 49 && value.appMessageType === 57;
+  const otherCard = value.type === 49 && (value.appMessageType ?? 57) !== 57;
+  const quote = otherCard || value.recall ? undefined : parseQuote(value.quote, value.type === 49 ? `image:${value.id}` : undefined);
   return {
     id: value.id,
+    serverId: value.recall ? undefined : trimmedText(value.serverId),
+    quote: quote ?? (appReply && !value.recall ? { state: 'missing' } : undefined),
     accountId: value.accountId,
     threadId: value.threadId,
     senderId: value.senderId,
@@ -597,7 +669,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
           await this.sendMedia(message, account, accountPath, destination, 'image', image, signal);
         }
         if (reply.text.trim()) {
-          await this.sendText(message, account, accountPath, destination, reply.text, signal);
+          await this.sendText(message, account, accountPath, destination, reply.text, reply.quoteMessageId, signal);
         }
         return;
       }
@@ -605,7 +677,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
         await this.sendMedia(message, account, accountPath, destination, 'voice', voice, signal);
         return;
       }
-      await this.sendText(message, account, accountPath, destination, reply.text, signal);
+      await this.sendText(message, account, accountPath, destination, reply.text, reply.quoteMessageId, signal);
     });
     // A failed attempt must not poison the queue or cause an automatic retry.
     this.sending = send.catch(() => {});
@@ -1071,7 +1143,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
 
   /** Only supported messages from a known direction are deliverable. */
   private eligible(message: NativeMessage): boolean {
-    const supported = (message.type === 1 && (message.body ?? '') !== '') ||
+    const supported = ((message.type === 1 || (message.type === 49 && message.quote !== undefined)) && (message.body ?? '') !== '') ||
       message.type === 3 || message.type === 34 || message.type === 43;
     if (!supported) {
       return false;
@@ -1163,12 +1235,14 @@ export class WechatMessagerAdapter implements MessagerAdapter {
       messages: [{
         id: `message:${message.id}`,
         text,
+        quote: message.quote,
+        quoteTarget: message.serverId ? { threadId, messageId: message.id, serverId: message.serverId } : undefined,
         senderId: sender,
         senderName,
         isSelf: self,
         timestamp: message.createdAt ?? undefined,
-        images: message.type === 3 ? [{
-          id: `image:${message.id}`,
+        images: message.type === 3 || message.quote?.imageId ? [{
+          id: message.quote?.imageId ?? `image:${message.id}`,
           load: (signal?: AbortSignal) => this.loadImage(message.id, account, username, signal)
         }] : undefined,
         audio: message.type === 34 ? {
@@ -1286,7 +1360,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
       value === undefined || value === null || isString(value))) {
       throw new Error('Unexpected WeChat group member fields.');
     }
-    return trimmedName(member.roomDisplayName) ?? trimmedName(member.displayName);
+    return trimmedText(member.roomDisplayName) ?? trimmedText(member.displayName);
   }
 
   /** Reads a contact's friend remark and label, falling back to the raw WeChat nickname. */
@@ -1307,8 +1381,8 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     // The label is usually the friend remark, but upstream tests its fields for emptiness
     // without trimming, so a whitespace-only remark can mask a real nickname. Falling back
     // to the raw nickname keeps the WeChat-wide name available for those contacts.
-    return trimmedName(result.remark) ?? trimmedName(result.displayName) ??
-      trimmedName(result.nickname);
+    return trimmedText(result.remark) ?? trimmedText(result.displayName) ??
+      trimmedText(result.nickname);
   }
 
   /** Account-scoped route built from a captured account ID, never a mutable current one. */
@@ -1539,10 +1613,15 @@ export class WechatMessagerAdapter implements MessagerAdapter {
 
   /** Sends text and waits for the daemon to accept it; uncertain sends are never repeated. */
   private async sendText(message: IncomingMessage, account: string, accountPath: string, destination: string,
-    text: string, signal?: AbortSignal): Promise<void> {
+    text: string, quoteMessageId?: string, signal?: AbortSignal): Promise<void> {
+    // Resolve the selected snapshot ID locally. Never forward model-supplied native IDs.
+    const target = quoteMessageId && destination === message.channel
+      ? (message.messages ?? [message]).find(source => source.id === quoteMessageId)?.quoteTarget : undefined;
+    const quote = target?.threadId === destination && quoteMessageId === `message:${target.messageId}`
+      ? { messageId: target.messageId, serverId: target.serverId } : undefined;
     await this.runSend(message, 'send', 'send', destination, async (operationSignal) => {
       const result = await this.request(`${accountPath}/sends`,
-        { threadId: destination, text }, operationSignal, { 'Idempotency-Key': randomUUID() });
+        { threadId: destination, text, quote }, operationSignal, { 'Idempotency-Key': randomUUID() });
       const intent = this.parseSendIntent(result, account, destination);
       return {
         id: intent.id,

@@ -27,7 +27,8 @@ export class ReadVideoTool implements Tool {
     strict: true
   };
 
-  public constructor(private readonly message?: IncomingMessage, private readonly maxVideoFramesPerMinute = MAX_VIDEO_FRAMES_PER_MINUTE) {
+  public constructor(private readonly message?: IncomingMessage, private readonly maxVideoFramesPerMinute = MAX_VIDEO_FRAMES_PER_MINUTE,
+    private readonly onSource?: (messageId: string) => void) {
     validateVideoFrameRate(maxVideoFramesPerMinute);
   }
 
@@ -93,6 +94,9 @@ export class ReadVideoTool implements Tool {
       if (!frames?.frames.length && content === 'frames' && maxFrames > 0) {
         throw new Error('Video frames are unavailable.');
       }
+    }
+    if (header.messageId && (frames?.frames.length || transcript?.status === 'ready')) {
+      this.onSource?.(header.messageId);
     }
     return new ToolImageResult(frames?.frames ?? [], {
       ...header, durationSeconds: frames?.durationSeconds ?? transcript?.durationSeconds ?? source.durationSeconds,

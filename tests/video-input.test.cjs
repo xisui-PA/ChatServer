@@ -6,6 +6,7 @@ const path = require('node:path');
 const childProcess = require('node:child_process');
 const limits = require('../src/limit');
 const { resolveContextLimits } = require('../src/context-limits');
+const { modelMemory } = require('../src/conversations/memory-format');
 const { videoFrameTimestamps, extractVideoFrames, loadVideoFrames } = require('../src/models/video-frames');
 const { createConversationInput } = require('../src/models/conversation-input');
 const { PendingMediaError } = require('../src/models/pending-media');
@@ -712,7 +713,7 @@ test('video frames use actual snapshot space and the same bounded sender labels 
   assert.ok(modelInputTokens(input, instructions, tools) <= 56000);
   const parts = input[0].content;
   const prompt = JSON.parse(parts[0].text);
-  assert.deepEqual(prompt.memory, memory);
+  assert.deepEqual(prompt.memory, modelMemory(memory));
   const [snapshot] = prompt.messages;
   assert.equal(snapshot.video.status, 'attached');
   assert.equal(snapshot.video.transcript.status, 'disabled');

@@ -12,6 +12,7 @@ import { randomInt, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ChatServerOptions } from './config';
 import { evaluateFilters, FilterAdapter, FilterOutcome } from './filters/interface';
+import { redactIgnoredMetadata, redactIgnoredQuote } from './filters/ignore-sender';
 import { createFilter } from './filters/registry';
 import { ConversationMessage, ImageFile, IncomingMessage, MessagerAdapter, OutgoingMessage } from './messagers/interface';
 import { createMessager } from './messagers/registry';
@@ -21,6 +22,7 @@ import { ModelRegistry } from './models/runtime';
 import { createTools } from './tools/registry';
 import { ConversationMemoryStore, MemoryCompactor } from './conversations/memory-store';
 import { summaryInstructions } from './conversations/memory-budget';
+import { modelMemory } from './conversations/memory-format';
 import { ConversationImageStore } from './conversations/image-store';
 import { ConversationVideoStore } from './conversations/video-store';
 import { limitReplyText } from './repliers/limits';
@@ -197,7 +199,7 @@ export class ChatServer {
         ),
         replierModel: replier.model,
         compactMemory: this.limits.mode === 'low' ? undefined : (older, budget) => model.generate(
-          JSON.stringify(older), summaryInstructions(budget), this.shutdown.signal, { localTools: [], apiTools: [] }
+          JSON.stringify(modelMemory(older)), summaryInstructions(budget), this.shutdown.signal, { localTools: [], apiTools: [] }
         ),
         memoryTokenLimit,
         imageLookupEnabled: localTools.some((tool) => ['read_image', 'read_video'].includes(tool.definition.name)),
@@ -329,14 +331,15 @@ export class ChatServer {
   private async selectMessages(
     chat: ResolvedChat,
     messages: readonly ConversationMessage[],
-    conversationId: string
+    conversationId: string,
+    ignoredSenderIds?: Set<string>
   ): Promise<ConversationMessage[]> {
     let selected = [...messages];
     for (const filter of chat.filters) {
       if (filter.selectMessages === undefined) {
         continue;
       }
-      const next = [...await filter.selectMessages(selected)];
+      const next = [...await filter.selectMessages(selected, ignoredSenderIds)];
       const retained = new Set(next);
       const excluded = selected.filter((source) => !retained.has(source));
       if (excluded.length > 0) {
@@ -397,6 +400,8 @@ export class ChatServer {
         message: {
           id: source.id ?? `message:${randomUUID()}`,
           text: source.text,
+          quote: source.quote,
+          quoteTarget: source.quoteTarget,
           senderId: source.senderId,
           senderName: source.senderName,
           isSelf: source.isSelf === true,
@@ -470,16 +475,20 @@ export class ChatServer {
           conversation.hasPendingMessages = false;
           const selfRevision = conversation.selfRevision;
           let messages = conversation.messages.map((entry) => entry.message);
+          const ignoredSenderIds = new Set<string>();
           // Exclusions apply before all decision filters, regardless of their order.
           try {
             messages = await this.selectMessages(conversation.chat, messages,
-              conversation.latest.channel ?? conversation.latest.senderId);
+              conversation.latest.channel ?? conversation.latest.senderId, ignoredSenderIds);
           } catch (error) {
             this.filterFailures += 1;
             throw error;
           }
           const retained = new Set(messages);
           conversation.messages = conversation.messages.filter((entry) => entry.revision > revision || retained.has(entry.message));
+          if (ignoredSenderIds.size) {
+            messages = messages.map(message => redactIgnoredQuote(message, ignoredSenderIds));
+          }
           if (conversation.chat.stt !== undefined) {
             messages = await conversation.chat.stt.transcribe(messages, this.shutdown.signal);
           } else {
@@ -492,11 +501,12 @@ export class ChatServer {
           const snapshot: IncomingMessage = {
             ...conversation.latest,
             ...latestIncoming,
+            metadata: redactIgnoredMetadata(conversation.latest.metadata, ignoredSenderIds, conversation.latest.senderId),
             text: messages.map((message) =>
               `${message.timestamp ?? ''} ${message.senderId}: ${message.text}`.trim()).join('\n'),
             messages
           };
-          if (await this.handleMessage(conversation, snapshot, selfRevision)) {
+          if (await this.handleMessage(conversation, snapshot, selfRevision, ignoredSenderIds)) {
             // Preserve arrivals during generation/delivery for the next turn.
             conversation.messages = conversation.messages.filter((entry) => entry.revision > revision);
           }
@@ -552,7 +562,8 @@ export class ChatServer {
   }
 
   /** Returns true when a snapshot is consumed by successful delivery or replier silence. */
-  private async handleMessage(conversation: ConversationState, message: IncomingMessage, selfRevision: number): Promise<boolean> {
+  private async handleMessage(conversation: ConversationState, message: IncomingMessage, selfRevision: number,
+    ignoredSenderIds: ReadonlySet<string> = new Set()): Promise<boolean> {
     const { chat, memoryKey } = conversation;
     if (this.closed) {
       return false;
@@ -579,11 +590,12 @@ export class ChatServer {
         console.warn(`[chat:${chat.name}] unable to cache generated images:`, error);
       }
     };
+    const canRead = ignoredSenderIds.size ? (senderId: string) => !ignoredSenderIds.has(senderId) : undefined;
     message = {
       ...message, contextLimits: this.limits, additionalContext: await chat.contextFile?.load(),
-      imageAccess: chat.imageLookupEnabled ? this.images.forConversation(memoryKey) : undefined,
+      imageAccess: chat.imageLookupEnabled ? this.images.forConversation(memoryKey, canRead) : undefined,
       videoAccess: chat.imageLookupEnabled ? this.videos.forConversation(memoryKey,
-        (source) => chat.messager.restoreVideo?.(source)) : undefined,
+        (source) => chat.messager.restoreVideo?.(source), canRead) : undefined,
       videoTranscription: chat.videoStt,
       onGeneratedImages: cacheGeneratedImages
     };

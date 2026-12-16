@@ -18,8 +18,8 @@ export enum FilterOutcome {
 export interface FilterAdapter {
   /** Human-readable adapter name, used in logs. */
   readonly name: string;
-  /** Removes excluded sources before any filter model or replier sees them. */
-  selectMessages?(messages: readonly ConversationMessage[]): Promise<readonly ConversationMessage[]>;
+  /** Remove excluded sources and report ignored senders for this turn's quotes and cached media. */
+  selectMessages?(messages: readonly ConversationMessage[], ignoredSenderIds?: Set<string>): Promise<readonly ConversationMessage[]>;
   /** Decides whether `message` should be replied to. */
   shouldReply(message: IncomingMessage): FilterOutcome | Promise<FilterOutcome>;
 }

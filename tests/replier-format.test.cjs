@@ -38,14 +38,16 @@ for (const mode of ['high', 'xhigh']) {
     const responses = [
       json({ memoryUpdates: { notes } }),
       json({ reply: false, text: '', memoryUpdates: { notes: [] } }),
-      json({ memoryUpdates: { notes: [], forget: ['note:old'] } })
+      json({ memoryUpdates: { notes: [], forget: ['note:0'] } })
     ];
     const model = replier({ generate: async (_, instructions) => {
       assert.match(instructions, /"memoryUpdates":\{"notes":\[\]\}/);
       assert.match(instructions, /memoryUpdates\.forget is optional/);
       return responses.shift();
     } });
-    const run = () => model.replyTo(message, FilterOutcome.Optional);
+    const run = () => model.replyTo({ ...message, memory: {
+      notes: [{ id: 'note:old', kind: 'fact', text: 'Old fact', sourceTimestamp: new Date().toISOString() }], replies: []
+    } }, FilterOutcome.Optional);
     assert.deepEqual((await run()).memoryUpdates, { notes, forget: [] });
     assert.deepEqual(await run(), { memoryUpdates: { notes: [], forget: [] } });
     assert.deepEqual((await run()).memoryUpdates, { notes: [], forget: ['note:old'] });

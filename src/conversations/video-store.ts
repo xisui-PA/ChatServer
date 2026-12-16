@@ -94,10 +94,12 @@ export class ConversationVideoStore {
     await this.operations;
   }
 
-  public forConversation(key: string, restore?: RestoreVideo): ConversationVideoAccess {
+  public forConversation(key: string, restore?: RestoreVideo, canRead?: (senderId: string) => boolean): ConversationVideoAccess {
     const prefix = createHash('sha256').update(key).digest('hex');
+    // A truncated legacy label cannot establish the sender's identity for a restricted turn.
+    const visible = (video: StoredVideo) => !canRead || (!video.senderId.endsWith('\n[truncated]') && canRead(video.senderId));
     return {
-      list: () => this.run(async () => Object.values(await this.read(prefix)).map(reference)),
+      list: () => this.run(async () => Object.values(await this.read(prefix)).filter(visible).map(reference)),
       remember: (source) => this.run(async () => {
         if (!source.video || !validId(source.id) || !validId(source.video.id)) {
           throw new Error('Cached videos need valid video and source message IDs.');
@@ -112,12 +114,17 @@ export class ConversationVideoStore {
         }
         const videos = await this.read(prefix);
         // Neither repeated inspection nor re-registration extends the original lifetime.
-        if (Object.hasOwn(videos, source.video.id)) {
+        const previous = videos[source.video.id];
+        if (previous) {
+          if (previous.messageId === source.id && previous.senderId.endsWith('\n[truncated]') && previous.senderId !== source.senderId) {
+            previous.senderId = source.senderId;
+            await this.write(prefix, videos);
+          }
           return;
         }
         videos[source.video.id] = {
           id: source.video.id, messageId: source.id,
-          senderId: boundedText(source.senderId, this.limits.conversationIdTokens),
+          senderId: source.senderId,
           senderName: source.senderName ? boundedText(source.senderName, this.limits.senderNameTokens) : undefined,
           timestamp: new Date(timestamp).toISOString(), expiresAt: new Date(timestamp + MEMORY_RETENTION_MS).toISOString(),
           source: source.video.source
@@ -126,7 +133,7 @@ export class ConversationVideoStore {
       }),
       get: async (id, fallback) => {
         const stored = await this.run(async () => (await this.read(prefix))[id]);
-        if (!stored) {
+        if (!stored || !visible(stored)) {
           return undefined;
         }
         return { ...reference(stored), video: {
@@ -136,7 +143,7 @@ export class ConversationVideoStore {
       },
       getTranscript: (id, cacheKey) => this.run(async () => {
         const stored = (await this.read(prefix))[id];
-        if (!stored || stored.transcriptKey !== cacheKey) {
+        if (!stored || !visible(stored) || stored.transcriptKey !== cacheKey) {
           return undefined;
         }
         try {
