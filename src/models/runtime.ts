@@ -202,8 +202,12 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
       // A reserved slot plus max_tool_calls=1 bounds image charges before execution.
       // On a network error the slot stays consumed because provider execution is unknown.
       let result: ResponseResult;
-      try {
+      if (signal.aborted) {
+        // Cancellation during the quota write happened before any provider request.
+        await reservation?.finish(0);
         signal.throwIfAborted();
+      }
+      try {
         result = await createResponse({
           baseUrl: this.baseUrl,
           model: this.modelId,

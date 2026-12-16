@@ -1,5 +1,7 @@
 import { DEFAULT_TOKEN_USAGE_MODE, TokenUsageMode } from '../context-limits';
-import { DEFAULT_DAILY_IMAGE_GEN_LIMIT, DEFAULT_IMAGE_SIZE } from '../limit';
+import { DEFAULT_IMAGE_SIZE } from '../limit';
+import { ImageGenerationQuota, ImageGenerationReservation } from './image-generation-quota';
+export type { ImageGenerationReservation } from './image-generation-quota';
 import { ImageFile } from '../messagers/interface';
 import { decodeImage } from '../messagers/images';
 import { ApiToolDefinition, ApiToolSpec } from '../tools/interface';
@@ -33,6 +35,7 @@ export interface ImageGenerationSettings {
   imageWidthLimit?: number;
   imageHeightLimit?: number;
   dailyImageGenLimit?: number;
+  weeklyImageGenLimit?: number;
 }
 
 /** Explicit enable/disable takes precedence over hosted-tool detection. */
@@ -40,44 +43,31 @@ export function supportsImageGeneration(settings: ImageGenerationSettings, apiTo
   return settings.imageGeneration ?? parseApiTools(apiTools).some((tool) => tool.type === 'image_generation');
 }
 
-interface DailyUsage {
-  day: string;
-  used: number;
-}
-
-/** A reserved request permits at most one image call, including on ambiguous failures. */
-export interface ImageGenerationReservation {
-  finish(used: number): Promise<void>;
-}
-
-/** Applies size settings and reserves process-local daily quota before provider requests. */
+/** Applies size settings and reserves quota before provider requests. */
 export class ImageGenerationPolicy {
   public readonly enabled: boolean;
   /** Maximum width and height for the prompt and returned image validation. */
   public readonly size: string;
-  private readonly dailyLimit: number;
-  private usage?: DailyUsage;
+  private readonly quota: ImageGenerationQuota;
 
   public constructor(
     settings: ImageGenerationSettings = {},
     apiTools: readonly ApiToolSpec[] = [],
-    mode: TokenUsageMode = DEFAULT_TOKEN_USAGE_MODE
+    mode: TokenUsageMode = DEFAULT_TOKEN_USAGE_MODE,
+    usageFile?: string | (() => string)
   ) {
     const defaults = DEFAULT_IMAGE_SIZE[mode];
     const width = parseImageDimension(settings.imageWidthLimit === undefined ? defaults.width : settings.imageWidthLimit);
     const height = parseImageDimension(settings.imageHeightLimit === undefined ? defaults.height : settings.imageHeightLimit);
     this.size = `${width}x${height}`;
-    this.dailyLimit = settings.dailyImageGenLimit ?? DEFAULT_DAILY_IMAGE_GEN_LIMIT;
-    if (!Number.isSafeInteger(this.dailyLimit) || this.dailyLimit < 0) {
-      throw new Error('dailyImageGenLimit must be a nonnegative safe integer.');
-    }
-    this.enabled = supportsImageGeneration(settings, apiTools) && this.dailyLimit > 0;
+    this.quota = new ImageGenerationQuota(settings.dailyImageGenLimit, settings.weeklyImageGenLimit, usageFile);
+    this.enabled = supportsImageGeneration(settings, apiTools) && this.quota.limit > 0;
   }
 
   /** Allow automatic sizing unless the configured tool requests a size within both limits. */
   public tools(apiTools: readonly ApiToolDefinition[]): ApiToolDefinition[] {
     const tools = apiTools.filter((tool) => tool.type !== 'image_generation');
-    if (!this.enabled || this.dailyLimit === 0) {
+    if (!this.enabled) {
       return tools;
     }
     const configured = apiTools.find((tool) => tool.type === 'image_generation');
@@ -102,36 +92,7 @@ export class ImageGenerationPolicy {
 
   /** Shared across conversations and retries. Unused slots are released only after a known response. */
   public async reserve(): Promise<ImageGenerationReservation | undefined> {
-    if (!this.enabled || this.dailyLimit === 0) {
-      return undefined;
-    }
-    const usage = this.currentUsage();
-    if (usage.used >= this.dailyLimit) {
-      return undefined;
-    }
-    // No await between checking and reserving: concurrent callers share this allowance.
-    usage.used += 1;
-    let finished = false;
-    return { finish: async (used) => {
-      if (finished || !Number.isSafeInteger(used) || used < 0) {
-        throw new Error('Invalid image generation quota settlement.');
-      }
-      finished = true;
-      // A request crossing midnight settles against its original day only.
-      const current = this.currentUsage();
-      if (current === usage) {
-        current.used += used - 1;
-      }
-    } };
-  }
-
-  private currentUsage(): DailyUsage {
-    const now = new Date();
-    const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    if (this.usage?.day !== day) {
-      this.usage = { day, used: 0 };
-    }
-    return this.usage;
+    return this.enabled ? this.quota.reserve() : undefined;
   }
 }
 

@@ -80,8 +80,8 @@ export const DEFAULT_IMAGE_SIZE = {
   high: { width: 2560, height: 1440 },
   xhigh: { width: 3840, height: 2160 }
 } as const;
-/** Daily image generation allowance shared by a messager's conversations. */
-export const DEFAULT_DAILY_IMAGE_GEN_LIMIT = 10;
+/** Weekly image generation allowance shared by a messager's conversations. */
+export const DEFAULT_WEEKLY_IMAGE_GEN_LIMIT = 70;
 /** Maximum decoded bytes in one received image. */
 export const MAX_IMAGE_BYTES = 5 * 1_024 * 1_024;
 /** Maximum base64 characters encoding an allowed image. */

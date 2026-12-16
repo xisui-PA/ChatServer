@@ -228,7 +228,8 @@ Each `chats` entry has a `messager` and optional `filters`:
 | `messager.imageGeneration` | Optional boolean; omitted enables generation when `apiTools` includes `image_generation`; `true` adds that tool, `false` removes it |
 | `messager.imageWidthLimit` | Maximum generated image width in pixels, defaulting to 1920 / 2560 / 3840 for low / high / xhigh |
 | `messager.imageHeightLimit` | Maximum generated image height in pixels, defaulting to 1088 / 1440 / 2160 for low / high / xhigh |
-| `messager.dailyImageGenLimit` | Daily image generation allowance shared across this messager's conversations; defaults to `10`; `0` disables it |
+| `messager.weeklyImageGenLimit` | Weekly image generation allowance shared across conversations. Defaults to `70` when neither limit is set. Set to `0` to disable generation. |
+| `messager.dailyImageGenLimit` | Daily allowance in place of the weekly limit. Set to `0` to disable generation. |
 | `messager.options` | Adapter settings below |
 | `filters` | Ordered filters; omitted or `[]` skips filtering |
 | `stt` | Optional object with `type: "model"`, required `model`, and optional `audioConversionCmd`; omitted disables voice input and video transcription |
@@ -284,7 +285,7 @@ provider or fallback. Put these settings inside `messager`:
 ```json
 {
   "imageGeneration": true,
-  "dailyImageGenLimit": 10
+  "weeklyImageGenLimit": 70
 }
 ```
 
@@ -338,9 +339,25 @@ When `read_image` is enabled, generated image references appear in `cachedImages
 and their bytes can be inspected in later turns, including after a restart or
 failed upload. Caching does not resend images, and no resend tool is provided.
 
-Quota is kept only in memory for each configured messager pipeline, shared across
-its conversations and generation retries. Usage resets on server restart and at
-midnight in the server's local timezone. No quota files are read or written.
+Each configured messager shares its allowance across conversations and retries.
+The default is **70 images per calendar week**, resetting Monday at midnight
+in the server's local time. To use a daily allowance, set `dailyImageGenLimit`
+and omit `weeklyImageGenLimit`. Daily usage resets at local midnight. Setting
+both limits is a configuration error, even when one is zero.
+
+Usage survives restarts and changes to the order of `chats`. ChatServer stores
+the current week's daily counts in `image-generation/<hash>.usage.json` under
+the configuration directory. The hash identifies the messager, service URL,
+selected account and configured set of chat IDs. Identical routes are numbered
+in their relative order. Switching between daily and weekly limits preserves
+usage. Old position-based files lack account identifiers and are left untouched.
+
+Processes sharing a local configuration directory lock each usage file during
+updates. If a refund cannot replace the file, the next update retries it from
+a saved copy. If storage cannot accept a copy, the running server keeps the
+correction in memory for retry. When a reservation cannot be saved, ChatServer
+logs a warning and continues with text replies.
+
 Before each image-capable provider request, ChatServer
 reserves one slot and sets `max_tool_calls: 1` (also limiting other hosted calls
 in that response). An unused slot is released when a response confirms no image

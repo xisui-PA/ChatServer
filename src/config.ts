@@ -1,5 +1,5 @@
 import { ContextLimits, ContextOverrides, DEFAULT_TOKEN_USAGE_MODE, resolveContextLimits, TokenUsageMode } from './context-limits';
-import { DEFAULT_DAILY_IMAGE_GEN_LIMIT, DEFAULT_IMAGE_SIZE, MIN_MEMORY_TOKEN_LIMIT, MAX_VIDEO_FRAMES_PER_MINUTE } from './limit';
+import { DEFAULT_IMAGE_SIZE, MIN_MEMORY_TOKEN_LIMIT, MAX_VIDEO_FRAMES_PER_MINUTE } from './limit';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import { hasFilter, listFilters } from './filters/registry';
@@ -9,6 +9,7 @@ import { parseLocalTools } from './tools/registry';
 import { ApiToolDefinition, ApiToolSpec, LocalToolSpec } from './tools/interface';
 import { parseApiTools } from './tools/api';
 import { parseImageDimension } from './models/image-generation';
+import { parseImageGenLimits } from './models/image-generation-quota';
 import { isBoolean, isNumber, isRecord, isString } from './type-guards';
 
 /** Configuration for a registered messager implementation. */
@@ -38,8 +39,10 @@ export interface MessagerSpec {
   imageWidthLimit?: number;
   /** Maximum generated image height in pixels. Defaults to the token usage mode’s image size. */
   imageHeightLimit?: number;
-  /** Shared daily generated-image allowance; defaults to 10, zero disables generation. */
+  /** Optional daily allowance in place of the weekly allowance. Zero disables generation. */
   dailyImageGenLimit?: number;
+  /** Shared weekly allowance, defaulting to 70. Zero disables generation. */
+  weeklyImageGenLimit?: number;
   /** Options passed to the messager factory. */
   options?: Readonly<Record<string, unknown>>;
 }
@@ -256,7 +259,7 @@ function parseMessagerSpec(value: unknown, where: string, limits: ContextLimits)
     throw new ConfigError(`${where}.tools has been replaced by localTools; rename it and use apiTools for provider-hosted tools.`);
   }
   warnUnknownKeys(value, ['name', 'replier', 'persona', 'memoryTokenLimit', 'mainAccount', 'localTools', 'apiTools',
-    'imageGeneration', 'imageWidthLimit', 'imageHeightLimit', 'dailyImageGenLimit', 'options'], where);
+    'imageGeneration', 'imageWidthLimit', 'imageHeightLimit', 'dailyImageGenLimit', 'weeklyImageGenLimit', 'options'], where);
   if (!isString(value.name) || !value.name.trim()) {
     throw new ConfigError(`${where}: "name" must be a non-empty registered messager name.`);
   }
@@ -282,9 +285,11 @@ function parseMessagerSpec(value: unknown, where: string, limits: ContextLimits)
   const defaultSize = DEFAULT_IMAGE_SIZE[limits.mode];
   const imageWidthLimit = imageDimensionLimit(value.imageWidthLimit, defaultSize.width, `${where}.imageWidthLimit`);
   const imageHeightLimit = imageDimensionLimit(value.imageHeightLimit, defaultSize.height, `${where}.imageHeightLimit`);
-  const dailyImageGenLimit = value.dailyImageGenLimit === undefined ? DEFAULT_DAILY_IMAGE_GEN_LIMIT : value.dailyImageGenLimit;
-  if (!isNumber(dailyImageGenLimit) || !Number.isSafeInteger(dailyImageGenLimit) || dailyImageGenLimit < 0) {
-    throw new ConfigError(`${where}.dailyImageGenLimit must be a nonnegative safe integer.`);
+  let imageGenLimits;
+  try {
+    imageGenLimits = parseImageGenLimits(value.dailyImageGenLimit, value.weeklyImageGenLimit);
+  } catch (error) {
+    throw new ConfigError(`${where}.${(error as Error).message}`);
   }
   if (!hasMessager(name)) {
     throw new ConfigError(
@@ -313,7 +318,7 @@ function parseMessagerSpec(value: unknown, where: string, limits: ContextLimits)
   }
   return { name, replier: parseReplier(value.replier, `${where}.replier`), persona,
     memoryTokenLimit: memoryTokenLimit as number | undefined, mainAccount, options, localTools, apiTools,
-    imageGeneration: value.imageGeneration as boolean | undefined, imageWidthLimit, imageHeightLimit, dailyImageGenLimit };
+    imageGeneration: value.imageGeneration as boolean | undefined, imageWidthLimit, imageHeightLimit, ...imageGenLimits };
 }
 
 /** Parses a filter specification and validates its registered name. */

@@ -684,6 +684,10 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     return send;
   }
 
+  public getAccountScope(): readonly [string, string | undefined] {
+    return [this.baseUrl, this.account ?? this.options.accountId?.trim()];
+  }
+
   public getStatus(): MessagerStatus {
     return {
       active: this.handler !== undefined,

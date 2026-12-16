@@ -200,6 +200,8 @@ export interface MessagerAdapter {
   ): void | Promise<void>;
   /** Returns cached health information for authorized server status queries. */
   getStatus?(): MessagerStatus;
+  /** Stable service and account identifiers, including accounts selected at startup. */
+  getAccountScope?(): readonly [string, string | undefined];
   /** Restores a lazy video loader, fenced to its original signed-in identity. */
   restoreVideo?(source: VideoSource): IncomingVideo | undefined;
   /** Releases transport resources. Called when the server closes. */

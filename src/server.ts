@@ -8,7 +8,8 @@ import {
   MIN_REPLY_DELAY_MS,
   PENDING_MEDIA_RETRY_DELAY_MS
 } from './limit';
-import { randomInt, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
+import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ChatServerOptions } from './config';
 import { evaluateFilters, FilterAdapter, FilterOutcome } from './filters/interface';
@@ -180,13 +181,28 @@ export class ChatServer {
 
   /** Creates the messager and filter adapters for each configured chat. */
   private buildChats(models: ModelRegistry): ResolvedChat[] {
+    const quotaScopes: (() => string)[] = [];
     return this.options.chats.map((definition, index) => {
       const name = `chat-${index + 1}`;
       const replier = typeof definition.messager.replier === 'string' ? { model: definition.messager.replier } : definition.messager.replier;
       const memoryTokenLimit = definition.messager.memoryTokenLimit ?? this.limits.memoryTokenLimit;
       const model = models.get(replier.model);
       const localTools = createTools(definition.messager.localTools, this.limits);
-      const imageGeneration = new ImageGenerationPolicy(definition.messager, definition.messager.apiTools, this.limits.mode);
+      const options = definition.messager.options ?? {};
+      const messager = createMessager(definition.messager.name, options, {
+        chatName: name, configDir: this.configDir, mainAccount: definition.messager.mainAccount
+      });
+      const chatIds = Array.isArray(options.chatIds) ? [...new Set(options.chatIds)].sort() : undefined;
+      const scope = () => JSON.stringify([definition.messager.name,
+        messager.getAccountScope?.() ?? [options.baseUrl, options.accountId], chatIds]);
+      quotaScopes.push(scope);
+      const imageGeneration = new ImageGenerationPolicy(definition.messager, definition.messager.apiTools, this.limits.mode, () => {
+        // Only identical routes need an ordinal. Other pipelines can move without inheriting usage.
+        const identity = scope();
+        const ordinal = quotaScopes.slice(0, index).filter(previous => previous() === identity).length;
+        const key = createHash('sha256').update(JSON.stringify([identity, ordinal])).digest('hex');
+        return path.join(this.configDir, 'image-generation', `${key}.usage.json`);
+      });
       const speech = definition.stt === undefined ? undefined : {
         ...definition.stt, transcriber: models.getTranscriber(definition.stt.model)
       };
@@ -213,11 +229,7 @@ export class ChatServer {
         videoStt: speech === undefined ? undefined : new VideoTranscriber(
           speech.transcriber, speech.model, speech.audioConversionCmd
         ),
-        messager: createMessager(definition.messager.name, definition.messager.options ?? {}, {
-          chatName: name,
-          configDir: this.configDir,
-          mainAccount: definition.messager.mainAccount
-        }),
+        messager,
         filters: definition.filters.map((spec) =>
           createFilter(spec.type, spec.options ?? {}, {
             chatName: name,
