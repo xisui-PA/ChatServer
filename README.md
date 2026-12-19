@@ -83,7 +83,7 @@ and name lookups. WeChat login and agent-wechat setup are managed separately.
    ```
 
 5. Send a **new** text message to the bot in the configured conversation.
-   Replies are processed sequentially with a random **1–3 minute** delay, including
+   Replies are processed sequentially with a random **30–120 second** delay, including
    before the first reply. With no filters, the reply model decides whether to
    respond. Stop with Ctrl+C.
 
@@ -111,6 +111,35 @@ The directory contains `config.json`, `models.json`, optional ignore/token files
 optional `<messager_name>_context` files, and automatically managed `conversations/`
 memory and image-cache files. An empty `chats` array
 runs no adapters.
+
+### Diagnosing delayed WeChat messages
+
+Start ChatServer with `--verbose` to append UTC timestamps and processing decisions
+to `chatserver-verbose.log` in the selected config directory. For example, run
+
+```sh
+npm start -- --verbose --config_dir ./chatserver-config
+```
+
+The console prints the full log path. Find `wechat message.committed` near the time
+of the delay. Follow its `cursor` to the `reading` line, then follow the short
+`message` label through `received` and `processing`. These lines show the first
+visible character of each message in the same order as the labels, for example
+`firstChar="你","👩🏽‍💻"`. Filter numbers start at 1 in configuration order.
+
+| Log entry | How to interpret it |
+| --- | --- |
+| `sourceToEventMs` | Time from the saved message timestamp to agent-wechat recording the event. A large gap occurred before ChatServer could read the event. |
+| `eventAgeMs` | Age of the daemon event when ChatServer handled its frame. Check for reconnects, earlier slow reads or stream buffering. Clock differences can affect both measurements. |
+| `frames=0` | Stream traffic with no complete event, such as a heartbeat or part of a frame. |
+| `checkpoint` | The adapter finished handling or skipping this event. Queued work can still be pending. |
+| `waiting for reply slot` | The shared worker is waiting the indicated `waitMs`. Other conversations can also be ahead in the queue. |
+| `outcome=denied` | The filter declined a reply. The next turn can include the retained messages. |
+| `replier decision=silent` | The replier processed the snapshot and chose to stay silent. Those messages leave the buffer. |
+
+The file includes these one-character previews and activity timestamps. It omits
+the rest of the text, display names and tokens. Thread and message labels change on restart.
+Restart without `--verbose` after reproducing the issue to stop appending to the file.
 
 ### Token usage and conversation memory
 
@@ -819,7 +848,7 @@ The same short-reply limits apply to the spoken text. ChatServer adds independen
 random **0.5–2 second** silences before and after the audio, without requiring
 FFmpeg on the ChatServer machine.
 
-Voice replies use the normal serial queue and 1–3 minute pacing. The adapter stages
+Voice replies use the normal serial queue and 30–120 second pacing. The adapter stages
 the padded WAV with `POST /uploads`, sends
 `{ "kind": "voice", "threadId": ..., "sourceId": ... }` to `POST /sends` with a
 fresh `Idempotency-Key`, and waits up to three minutes for the matching
@@ -836,7 +865,7 @@ Omitting `tts` keeps replies in text. Restart after configuration changes.
 - **Queue:** One FIFO entry per conversation. Each turn uses messages since the last
   successful reply or replier decision to stay silent, capped at the latest 30 source
   messages. Filter denials retain messages for later turns. New arrivals update
-  pending context. Processing and sending are sequential, paced at 1–3 minutes.
+  pending context. Processing and sending are sequential, paced at 30–120 seconds.
 - **Event stream:** `start` performs one
   `GET /v1/accounts/{account}/threads?limit=1` lookup and keeps only its
   `asOfEventCursor`; the returned threads are not paged and no message history is

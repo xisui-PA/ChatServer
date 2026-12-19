@@ -1,4 +1,5 @@
 import { ConversationMessage, IncomingMessage } from '../messagers/interface';
+import type { Trace } from '../verbose-log';
 
 /**
  * Decision from an individual filter or a chain of filters.
@@ -43,16 +44,20 @@ export interface FilterEvaluation {
  */
 export async function evaluateFilters(
   filters: readonly FilterAdapter[],
-  message: IncomingMessage
+  message: IncomingMessage,
+  trace?: Trace
 ): Promise<FilterEvaluation> {
-  for (const filter of filters) {
+  for (const [index, filter] of filters.entries()) {
     let result: FilterOutcome;
 
     try {
+      trace?.(`filter ${index + 1} started`);
       result = await filter.shouldReply(message);
     } catch (error) {
+      trace?.(`filter ${index + 1} failed`);
       return { outcome: FilterOutcome.Denied, decidedBy: filter.name, error };
     }
+    trace?.(`filter ${index + 1} outcome=${result}`);
 
     if (result !== FilterOutcome.Optional) {
       return { outcome: result, decidedBy: filter.name };
