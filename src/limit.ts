@@ -2,17 +2,17 @@
 
 // Model input and conversation snapshots.
 /**
- * Budget calculations with the current values:
+ * Low mode baseline. See context-limits.ts for startup presets:
  * - Recent-message JSON: CONVERSATION_TEXT_TOKENS - CONVERSATION_METADATA_TOKENS
  *   = 8,000 - 1,500 = 6,500 tokens; the snapshot including metadata gets 8,000.
  * - Combined text allowance: CONVERSATION_TEXT_TOKENS + MESSAGER_CONTEXT_TOKENS
- *   + MAX_MEMORY_TOKEN_LIMIT = 8,000 + 2,000 + 16,000 = 26,000 tokens.
- *   With the default memory limit: 8,000 + 2,000 + 1,000 = 11,000 tokens.
+ *   + DEFAULT_MEMORY_TOKEN_LIMIT = 8,000 + 2,000 + 1,000 = 11,000 tokens.
  * Metadata is already included in CONVERSATION_TEXT_TOKENS; do not add it again.
  * Actual memory uses messager.memoryTokenLimit; context and memory may be absent.
- * These sums exclude instructions, tool definitions/results, image estimates, and
+ * Video transcript text has a separate 2,000-token allowance per initial input.
+ * These sums exclude video transcripts, instructions, tool definitions/results, image estimates, and
  * wrapping serialization overhead. The complete input must fit MODEL_INPUT_TOKENS
- * (64,000 tokens), checked separately for each model request.
+ * or the lower configured limit, checked separately for each model request.
  */
 /** Text budget for the recent-message snapshot and its metadata. */
 export const CONVERSATION_TEXT_TOKENS = 8_000;
@@ -30,8 +30,10 @@ export const CONVERSATION_ID_TOKENS = 100;
 export const SENDER_NAME_TOKENS = 100;
 /** Separate token budget for the optional messager context file. */
 export const MESSAGER_CONTEXT_TOKENS = 2_000;
-/** Total application input budget, including instructions, tools, and images. */
-export const MODEL_INPUT_TOKENS = 64_000;
+/** Shared request ceiling, leaving 200k beyond xhigh's 800k combined text allowance. */
+export const MODEL_INPUT_TOKENS = 1_000_000;
+/** Baseline allowance for instructions, tool definitions and JSON wrapping when sizing memory. */
+export const MODEL_REQUEST_OVERHEAD_TOKENS = 4_096;
 /** Maximum retained tokens from one tool result. */
 export const TOOL_RESULT_TOKENS = 8_000;
 /** Estimated input tokens reserved per image, independent of provider billing. */
@@ -49,13 +51,15 @@ export const DEFAULT_MEMORY_TOKEN_LIMIT = 1_000;
 /** Smallest configurable memory budget, allowing room for entry metadata. */
 export const MIN_MEMORY_TOKEN_LIMIT = 100;
 /** Largest configurable memory budget and memory input allowance. */
-export const MAX_MEMORY_TOKEN_LIMIT = 16_000;
+export const MAX_MEMORY_TOKEN_LIMIT = 760_000;
 /** Memory lifetime measured from the earliest original source. */
 export const MEMORY_RETENTION_MS = 3 * 24 * 60 * 60 * 1_000;
 /** Interval between cleanup passes over inactive memory files. */
 export const MEMORY_CLEANUP_INTERVAL_MS = 60 * 60 * 1_000;
-/** Maximum memory file size accepted from disk. */
-export const MAX_MEMORY_FILE_BYTES = 256 * 1_024;
+/** Minimum delay after a failed summary before retrying that conversation. */
+export const MEMORY_COMPACTION_RETRY_MS = 60_000;
+/** Keep the original 256 KiB per 16,000 tokens of space for serialized memory. */
+export const MAX_MEMORY_FILE_BYTES = Math.round(MAX_MEMORY_TOKEN_LIMIT * (256 * 1_024 / 16_000) / 1_000) * 1_000;
 /** Maximum retained text tokens in a single memory note. */
 export const MEMORY_NOTE_TOKENS = 300;
 /** Maximum characters accepted in a model-proposed memory note. */
@@ -69,23 +73,45 @@ export const MAX_MEMORY_SOURCE_IDS = 64;
 /** Maximum characters in memory, source, and cached image IDs; accommodates encoded WeChat IDs. */
 export const MAX_MEMORY_ID_CHARS = 1_024;
 
-// Images, voice input, and local audio conversion.
-/** Default maximum generated image width in pixels. */
-export const DEFAULT_IMAGE_WIDTH_LIMIT = 1024;
-/** Default maximum generated image height in pixels. */
-export const DEFAULT_IMAGE_HEIGHT_LIMIT = 1024;
-/** Daily image generation allowance shared by a messager's conversations. */
-export const DEFAULT_DAILY_IMAGE_GEN_LIMIT = 10;
+// Images, video frames, voice input, and local media conversion.
+/** Maximum generated image dimensions in pixels, selected at startup. */
+export const DEFAULT_IMAGE_SIZE = {
+  low: { width: 1920, height: 1088 },
+  high: { width: 2560, height: 1440 },
+  xhigh: { width: 3840, height: 2160 }
+} as const;
+/** Weekly image generation allowance shared by a messager's conversations. */
+export const DEFAULT_WEEKLY_IMAGE_GEN_LIMIT = 70;
 /** Maximum decoded bytes in one received image. */
 export const MAX_IMAGE_BYTES = 5 * 1_024 * 1_024;
 /** Maximum base64 characters encoding an allowed image. */
 export const MAX_ENCODED_IMAGE_BYTES = 4 * Math.ceil(MAX_IMAGE_BYTES / 3);
-/** Maximum decoded bytes in one voice recording or converted audio file. */
-export const MAX_AUDIO_BYTES = 20 * 1_024 * 1_024;
-/** Maximum base64 characters encoding an allowed voice recording. */
-export const MAX_ENCODED_AUDIO_BYTES = 4 * Math.ceil(MAX_AUDIO_BYTES / 3);
+/** Shared byte cap for a video playback copy, audio recording, or converted audio file. */
+export const MAX_MEDIA_BYTES = 25 * 1_024 * 1_024;
+/** Maximum base64 characters encoding allowed audio/video media. */
+export const MAX_ENCODED_MEDIA_BYTES = 4 * Math.ceil(MAX_MEDIA_BYTES / 3);
 /** Maximum images attached to a single model snapshot. */
 export const MAX_IMAGES_PER_SNAPSHOT = 4;
+/** Positive integer sampling rate; partial minutes receive at least one frame. */
+export const MAX_VIDEO_FRAMES_PER_MINUTE = 4;
+/** Maximum video duration accepted for local frame extraction. */
+export const MAX_VIDEO_DURATION_SECONDS = 30 * 60;
+/** Maximum decoded input frame area, checked before running the video decoder. */
+export const MAX_VIDEO_PIXELS = 16_777_216;
+/** Maximum longest edge of an extracted video frame. */
+export const MAX_VIDEO_FRAME_DIMENSION = 1_024;
+/** Maximum combined encoded image bytes produced from one video. */
+export const MAX_VIDEO_FRAME_BYTES = 20 * 1_024 * 1_024;
+/** Shared deadline for probing and extracting all frames from a video. */
+export const VIDEO_PROCESSING_TIMEOUT_MS = 60_000;
+/** Maximum retained video references per conversation; oldest sources are evicted first. */
+export const MAX_CACHED_VIDEOS_PER_CONVERSATION = 30;
+/** Maximum combined playback and transcript bytes cached per conversation. */
+export const MAX_VIDEO_CACHE_BYTES = 256 * 1_024 * 1_024;
+/** Maximum JSON bytes in a conversation's video reference manifest. */
+export const MAX_VIDEO_CACHE_FILE_BYTES = 256 * 1_024;
+/** Prompt allowance for older video source labels, excluding playback bytes. */
+export const CACHED_VIDEO_REFERENCE_TOKENS = 1_000;
 /** Maximum persisted images per conversation; oldest images are evicted first. */
 export const MAX_CACHED_IMAGES_PER_CONVERSATION = 30;
 /** Maximum bytes in a conversation's image map, separate from its text memory. */
@@ -98,6 +124,18 @@ export const MAX_MEDIA_ATTEMPTS = 3;
 export const MEDIA_RESPONSE_OVERHEAD_BYTES = 64 * 1_024;
 /** Maximum characters accepted from a speech-to-text model. */
 export const MAX_TRANSCRIPT_CHARS = 32_000;
+/** Maximum retained video transcript text, across all audio chunks. */
+export const MAX_VIDEO_TRANSCRIPT_CHARS = 256_000;
+/** Maximum retained timing segments across all video audio chunks. */
+export const MAX_VIDEO_TRANSCRIPT_SEGMENTS = 4_000;
+/** Maximum JSON bytes in one persisted video transcript. */
+export const MAX_VIDEO_TRANSCRIPT_FILE_BYTES = 1_024 * 1_024;
+/** Maximum transcript tokens delivered in one initial input or tool response. */
+export const VIDEO_TRANSCRIPT_TOKENS = 2_000;
+/** Audio chunk duration for bounded, sequential video STT requests. */
+export const VIDEO_AUDIO_CHUNK_SECONDS = 60;
+/** Audio context returned on either side of a requested video timestamp. */
+export const VIDEO_TRANSCRIPT_CONTEXT_SECONDS = 15;
 /** Default deadline for a local audio conversion command. */
 export const AUDIO_CONVERSION_TIMEOUT_MS = 30_000;
 /** Maximum stderr characters retained from an audio converter. */
@@ -133,15 +171,15 @@ export const MODEL_DISCOVERY_TIMEOUT_MS = 10_000;
 /** Maximum choices printed when guided setup also accepts a custom value. */
 export const MAX_SETUP_CHOICES = 30;
 /** Minimum random delay before a reply slot becomes available. */
-export const MIN_REPLY_DELAY_MS = 60_000;
+export const MIN_REPLY_DELAY_MS = 30_000;
 /** Inclusive maximum random delay before a reply slot becomes available. */
-export const MAX_REPLY_DELAY_MS = 180_000;
+export const MAX_REPLY_DELAY_MS = 120_000;
 /** Maximum deferred conversation retries for pending media. */
 export const MAX_PENDING_MEDIA_RETRIES = 2;
 /** Initial delay for pending-media retries; doubles on each retry. */
 export const PENDING_MEDIA_RETRY_DELAY_MS = 30_000;
 /** Default base delay before reconnecting an interrupted WeChat event stream. */
-export const WECHAT_RECONNECT_INTERVAL_MS = 1_000;
+export const WECHAT_RECONNECT_INTERVAL_MS = 60_000;
 /** Default deadline for each WeChat REST request and SSE connect/idle wait. */
 export const WECHAT_REQUEST_TIMEOUT_MS = 30_000;
 /** Maximum wait for a WeChat stream reader to acknowledge cancellation. */
@@ -184,8 +222,6 @@ export const MAX_WEB_REDIRECTS = 5;
 export const MAX_READ_URL_CHARS = 2_048;
 /** Maximum readable characters extracted from one web page. */
 export const MAX_WEB_TEXT_CHARS = 20_000;
-/** Text-length threshold for marking a page as possibly truncated. */
-export const WEB_TRUNCATION_THRESHOLD_CHARS = MAX_WEB_TEXT_CHARS - 100;
 /** Maximum HTML nodes visited during traversal or text extraction. */
 export const MAX_HTML_NODES = 100_000;
 /** Maximum characters retained in a web page title. */

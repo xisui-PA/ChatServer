@@ -1,12 +1,13 @@
+import { LOW_CONTEXT } from '../context-limits';
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import {
-  CONVERSATION_ID_TOKENS, MAX_CACHED_IMAGES_PER_CONVERSATION, MAX_IMAGE_CACHE_FILE_BYTES, MAX_MEMORY_ID_CHARS,
-  MEMORY_CLEANUP_INTERVAL_MS, MEMORY_RETENTION_MS, SENDER_NAME_TOKENS
+  MAX_CACHED_IMAGES_PER_CONVERSATION, MAX_IMAGE_CACHE_FILE_BYTES, MAX_MEMORY_ID_CHARS,
+  MEMORY_CLEANUP_INTERVAL_MS, MEMORY_RETENTION_MS
 } from '../limit';
 import { ConversationMessage, ImageFile as GeneratedImageFile, IncomingImage } from '../messagers/interface';
-import { imageDataUrl } from '../messagers/images';
+import { imageAuthor, imageDataUrl } from '../messagers/images';
 import { boundedText } from '../models/input-budget';
 import { isRecord, isString } from '../type-guards';
 
@@ -18,6 +19,9 @@ export interface CachedImageReference {
   senderName?: string;
   timestamp: string;
   expiresAt: string;
+  /** Source video and sampling position, present only for extracted frames. */
+  videoId?: string;
+  videoTimestampSeconds?: number;
   /** Omitted for received images; generated artifacts are never attributed to a user. */
   origin?: 'generated';
   /** A failed send is unconfirmed and may still have reached the remote chat. */
@@ -35,9 +39,14 @@ export interface ConversationImageAccess {
   save(source: ConversationMessage, image: IncomingImage, dataUrl: string): Promise<void>;
 }
 
+/** Posting identity is private to the cache. Model labels identify the original author. */
+interface StoredImage extends CachedImage {
+  postedBy?: string;
+}
+
 interface ImageFile {
   version: 1;
-  images: Record<string, CachedImage>;
+  images: Record<string, StoredImage>;
 }
 
 /** Rejects URLs and malformed data instead of fetching arbitrary locations. */
@@ -54,6 +63,7 @@ function imageReference(image: CachedImage): CachedImageReference {
   return {
     id: image.id, messageId: image.messageId, senderId: image.senderId,
     senderName: image.senderName, timestamp: image.timestamp, expiresAt: image.expiresAt,
+    ...(image.videoId === undefined ? {} : { videoId: image.videoId, videoTimestampSeconds: image.videoTimestampSeconds }),
     ...(image.origin === 'generated' ? { origin: image.origin, deliveryStatus: image.deliveryStatus } : {})
   };
 }
@@ -64,7 +74,7 @@ export class ConversationImageStore {
   private operations: Promise<void> = Promise.resolve();
   private timer?: ReturnType<typeof setInterval>;
 
-  public constructor(configDir: string) {
+  public constructor(configDir: string, private readonly limits = LOW_CONTEXT) {
     this.directory = path.join(configDir, 'conversations');
   }
 
@@ -82,16 +92,19 @@ export class ConversationImageStore {
     await this.operations;
   }
 
-  public forConversation(key: string): ConversationImageAccess {
+  public forConversation(key: string, canRead?: (senderId: string) => boolean): ConversationImageAccess {
     const filePath = this.filePath(key);
+    // Old entries have no reliable posting identity. Keep them off restricted turns.
+    const visible = (image: StoredImage) => !canRead || image.origin === 'generated' ||
+      (image.postedBy !== undefined && canRead(image.senderId) && canRead(image.postedBy));
     return {
       list: () => this.run(async () => {
         const images = await this.read(filePath);
-        return Object.values(images).map(imageReference);
+        return Object.values(images).filter(visible).map(imageReference);
       }),
       get: (id) => this.run(async () => {
         const image = (await this.read(filePath))[id];
-        return image ? { ...image, dataUrl: validateDataUrl(image.dataUrl) } : undefined;
+        return image && visible(image) ? { ...imageReference(image), dataUrl: validateDataUrl(image.dataUrl) } : undefined;
       }),
       save: (source, image, dataUrl) => this.run(async () => {
         if (!source.id || source.id.length > MAX_MEMORY_ID_CHARS || !image.id || image.id.length > MAX_MEMORY_ID_CHARS) {
@@ -103,15 +116,25 @@ export class ConversationImageStore {
           return;
         }
         const images = await this.read(filePath);
-        // Repeated processing must never refresh the original image's expiry.
-        if (Object.hasOwn(images, image.id)) {
+        const author = imageAuthor(source, image);
+        // A frame extracted from a legacy video may still have only its abbreviated label.
+        const postedBy = image.videoId !== undefined && source.senderId.endsWith('\n[truncated]') ? undefined : source.senderId;
+        // Backfill older attribution when the original message is available, without refreshing expiry.
+        const previous = images[image.id];
+        if (previous) {
+          if (!previous.origin && previous.messageId === source.id && previous.postedBy === undefined && postedBy !== undefined) {
+            previous.senderId = author.senderId;
+            previous.postedBy = postedBy;
+            await this.write(filePath, images);
+          }
           return;
         }
         images[image.id] = {
-          id: image.id, messageId: source.id, senderId: boundedText(source.senderId, CONVERSATION_ID_TOKENS),
-          senderName: source.senderName ? boundedText(source.senderName, SENDER_NAME_TOKENS) : undefined,
+          id: image.id, messageId: source.id, senderId: author.senderId, postedBy,
+          senderName: author.senderName ? boundedText(author.senderName, this.limits.senderNameTokens) : undefined,
           timestamp: new Date(timestamp).toISOString(),
-          expiresAt: new Date(timestamp + MEMORY_RETENTION_MS).toISOString(), dataUrl: validateDataUrl(dataUrl)
+          expiresAt: new Date(timestamp + MEMORY_RETENTION_MS).toISOString(), dataUrl: validateDataUrl(dataUrl),
+          ...(image.videoId === undefined ? {} : { videoId: image.videoId, videoTimestampSeconds: image.videoTimestampSeconds })
         };
         await this.write(filePath, images);
       })
@@ -173,7 +196,7 @@ export class ConversationImageStore {
   }
 
   /** Derives expiry from source time, including on every lookup after startup. */
-  private async read(filePath: string): Promise<Record<string, CachedImage>> {
+  private async read(filePath: string): Promise<Record<string, StoredImage>> {
     try {
       const stat = await fs.stat(filePath);
       if (stat.size > MAX_IMAGE_CACHE_FILE_BYTES) {
@@ -183,14 +206,17 @@ export class ConversationImageStore {
       if (value?.version !== 1 || !isRecord(value.images)) {
         throw new Error('Expected a version 1 image cache file.');
       }
-      const images: Record<string, CachedImage> = Object.create(null);
+      const images: Record<string, StoredImage> = Object.create(null);
       const now = Date.now();
       for (const [id, image] of Object.entries(value.images)) {
         if (!image || image.id !== id || !id || id.length > MAX_MEMORY_ID_CHARS ||
           !isString(image.messageId) || !image.messageId || image.messageId.length > MAX_MEMORY_ID_CHARS ||
-          !isString(image.senderId) || !isString(image.timestamp) ||
+          !isString(image.senderId) || (image.postedBy !== undefined && !isString(image.postedBy)) || !isString(image.timestamp) ||
           !Number.isFinite(Date.parse(image.timestamp)) || !isString(image.dataUrl) ||
           (image.senderName !== undefined && !isString(image.senderName)) ||
+          (image.videoId !== undefined && (!isString(image.videoId) || !image.videoId || image.videoId.length > MAX_MEMORY_ID_CHARS ||
+            typeof image.videoTimestampSeconds !== 'number' || !Number.isFinite(image.videoTimestampSeconds) || image.videoTimestampSeconds < 0)) ||
+          (image.videoId === undefined && image.videoTimestampSeconds !== undefined) ||
           (image.origin !== undefined && image.origin !== 'generated') ||
           (image.origin === 'generated'
             ? !['pending', 'sent', 'failed'].includes(image.deliveryStatus ?? '')
@@ -200,8 +226,8 @@ export class ConversationImageStore {
         const timestamp = Date.parse(image.timestamp);
         if (timestamp <= now && timestamp + MEMORY_RETENTION_MS > now) {
           images[id] = {
-            ...imageReference(image), senderId: boundedText(image.senderId, CONVERSATION_ID_TOKENS),
-            senderName: image.senderName ? boundedText(image.senderName, SENDER_NAME_TOKENS) : undefined,
+            ...imageReference(image), postedBy: image.postedBy,
+            senderName: image.senderName ? boundedText(image.senderName, this.limits.senderNameTokens) : undefined,
             timestamp: image.timestamp, expiresAt: new Date(timestamp + MEMORY_RETENTION_MS).toISOString(), dataUrl: image.dataUrl
           };
         }
@@ -209,14 +235,14 @@ export class ConversationImageStore {
       return images;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        return Object.create(null) as Record<string, CachedImage>;
+        return Object.create(null) as Record<string, StoredImage>;
       }
       throw error;
     }
   }
 
   /** Bounds disk usage and atomically replaces the map with owner-only permissions. */
-  private async write(filePath: string, images: Record<string, CachedImage>): Promise<void> {
+  private async write(filePath: string, images: Record<string, StoredImage>): Promise<void> {
     const entries = Object.values(images).sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
     while (entries.length > MAX_CACHED_IMAGES_PER_CONVERSATION) {
       entries.shift();

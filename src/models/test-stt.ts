@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { MAX_AUDIO_BYTES, DEFAULT_MODEL_TIMEOUT_MS } from '../limit';
+import { MAX_MEDIA_BYTES, DEFAULT_MODEL_TIMEOUT_MS } from '../limit';
 import { audioFile } from '../messagers/audio';
 import { AudioFile } from '../messagers/interface';
 import { CliError, hasFlag, optionalValue, requireValue } from './cli-support';
@@ -23,7 +23,7 @@ Options:
   --config_dir <dir>             Config folder
   -h, --help                     Show this help
 
-Supported input: mp3, mpeg, mpga, wav, ogg, flac, m4a, mp4, webm; maximum ${MAX_AUDIO_BYTES / (1024 * 1024)} MiB.
+Supported input: mp3, mpeg, mpga, wav, ogg, flac, m4a, mp4, webm; maximum ${MAX_MEDIA_BYTES / (1024 * 1024)} MiB.
 Use --audio-conversion-cmd for WAV-only engines such as speech.cpp.
 Paths resolve from the current directory. Original audio is never modified.
 The API key is read from CHATSERVER_MODEL_API_KEY or the OS credential manager.
@@ -34,8 +34,8 @@ async function readAudio(file: string): Promise<AudioFile> {
   const input = await fs.open(file, 'r');
   try {
     const stat = await input.stat();
-    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_AUDIO_BYTES) {
-      throw new CliError(`Audio input must be a nonempty regular file no larger than ${MAX_AUDIO_BYTES / (1024 * 1024)} MiB.`);
+    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_MEDIA_BYTES) {
+      throw new CliError(`Audio input must be a nonempty regular file no larger than ${MAX_MEDIA_BYTES / (1024 * 1024)} MiB.`);
     }
     const data = await input.readFile();
     const audio = audioFile(data.toString('base64'), path.extname(file).slice(1), 0);

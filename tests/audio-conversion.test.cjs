@@ -6,6 +6,7 @@ const path = require('node:path');
 const { convertAudio } = require('../src/models/audio-conversion');
 const { VoiceTranscriber } = require('../src/models/voice-transcriber');
 const { ChatServer } = require('../src/server');
+const { MAX_MEDIA_BYTES } = require('../src/limit');
 
 const audio = { data: Buffer.from('ID3fixture'), filename: 'voice_22.mp3', mimeType: 'audio/mpeg' };
 
@@ -32,7 +33,7 @@ else {
   wav.writeUInt32LE(16000, 24); wav.writeUInt32LE(32000, 28); wav.writeUInt16LE(2, 32);
   wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(4, 40);
   fs.writeFileSync(process.argv[3], mode === 'empty' ? '' : mode === 'wrong' ? Buffer.alloc(48) : wav);
-  if (mode === 'oversized') fs.truncateSync(process.argv[3], 20 * 1024 * 1024 + 1);
+  if (mode === 'oversized') fs.truncateSync(process.argv[3], ${MAX_MEDIA_BYTES + 1});
 }
 `);
   t.after(() => fs.rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
@@ -76,7 +77,7 @@ for (const [mode, message] of [
   ['missing', /did not create/],
   ['empty', /nonempty WAV/],
   ['wrong', /must produce WAV data/],
-  ['oversized', /no larger than 20 MiB/]
+  ['oversized', /no larger than 25 MiB/]
 ]) {
   test(`conversion rejects ${mode} output and cleans up`, async (t) => {
     const fixture = await converter(t, mode);

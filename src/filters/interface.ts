@@ -1,4 +1,5 @@
 import { ConversationMessage, IncomingMessage } from '../messagers/interface';
+import type { Trace } from '../verbose-log';
 
 /**
  * Decision from an individual filter or a chain of filters.
@@ -18,8 +19,8 @@ export enum FilterOutcome {
 export interface FilterAdapter {
   /** Human-readable adapter name, used in logs. */
   readonly name: string;
-  /** Removes excluded sources before any filter model or replier sees them. */
-  selectMessages?(messages: readonly ConversationMessage[]): Promise<readonly ConversationMessage[]>;
+  /** Remove excluded sources and report ignored senders for this turn's quotes and cached media. */
+  selectMessages?(messages: readonly ConversationMessage[], ignoredSenderIds?: Set<string>): Promise<readonly ConversationMessage[]>;
   /** Decides whether `message` should be replied to. */
   shouldReply(message: IncomingMessage): FilterOutcome | Promise<FilterOutcome>;
 }
@@ -43,16 +44,20 @@ export interface FilterEvaluation {
  */
 export async function evaluateFilters(
   filters: readonly FilterAdapter[],
-  message: IncomingMessage
+  message: IncomingMessage,
+  trace?: Trace
 ): Promise<FilterEvaluation> {
-  for (const filter of filters) {
+  for (const [index, filter] of filters.entries()) {
     let result: FilterOutcome;
 
     try {
+      trace?.(`filter ${index + 1} started`);
       result = await filter.shouldReply(message);
     } catch (error) {
+      trace?.(`filter ${index + 1} failed`);
       return { outcome: FilterOutcome.Denied, decidedBy: filter.name, error };
     }
+    trace?.(`filter ${index + 1} outcome=${result}`);
 
     if (result !== FilterOutcome.Optional) {
       return { outcome: result, decidedBy: filter.name };

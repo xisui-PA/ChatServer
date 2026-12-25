@@ -3,6 +3,7 @@ import path from 'node:path';
 import { MessagerAdapter } from './interface';
 import { WechatMessagerAdapter } from './wechat';
 import { isNumber, isString } from '../type-guards';
+import type { Trace } from '../verbose-log';
 
 /**
  * Context passed to messager factories when a chat is created.
@@ -14,6 +15,8 @@ export interface MessagerFactoryContext {
   configDir: string;
   /** Optional controller account, monitored for direct status commands. */
   mainAccount?: string;
+  /** Optional diagnostics for this pipeline. */
+  trace?: Trace;
 }
 
 /**
@@ -102,5 +105,5 @@ registerMessager('wechat', (options, context) => {
     ])],
     reconnectIntervalMs: options.reconnectIntervalMs as number | undefined,
     timeoutMs: options.timeoutMs as number | undefined
-  });
+  }, context.trace);
 });

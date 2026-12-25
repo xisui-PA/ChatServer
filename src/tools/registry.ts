@@ -1,19 +1,22 @@
+import { ContextLimits, LOW_CONTEXT } from '../context-limits';
 import { CalculateTool } from './calculate';
 import { CurrentTimeTool } from './current-time';
 import { LocalToolSpec, Tool } from './interface';
 import { ReadUrlTool } from './read-url';
-import { WebSearchTool } from './web-search';
+import { DuckDuckGoSearchProvider, WebSearchTool } from './web-search';
 import { ReadImageTool } from './read-image';
+import { ReadVideoTool } from './read-video';
 import { isRecord, isString } from '../type-guards';
 
-export const DEFAULT_TOOL_NAMES: readonly string[] = ['web_search', 'read_url', 'calculate', 'current_time', 'read_image'];
+export const DEFAULT_TOOL_NAMES: readonly string[] = ['web_search', 'read_url', 'calculate', 'current_time', 'read_image', 'read_video'];
 
-const factories = new Map<string, () => Tool>([
-  ['web_search', () => new WebSearchTool()],
-  ['read_url', () => new ReadUrlTool()],
+const factories = new Map<string, (limits: ContextLimits) => Tool>([
+  ['web_search', (limits) => new WebSearchTool(new DuckDuckGoSearchProvider(limits))],
+  ['read_url', (limits) => new ReadUrlTool(limits)],
   ['calculate', () => new CalculateTool()],
   ['current_time', () => new CurrentTimeTool()],
-  ['read_image', () => new ReadImageTool()]
+  ['read_image', () => new ReadImageTool()],
+  ['read_video', () => new ReadVideoTool()]
 ]);
 
 /** Registers a tool implementation, including replacement search backends. */
@@ -51,13 +54,13 @@ export function parseLocalTools(value: unknown): string[] {
 }
 
 /** Creates a per-replier tool set; an empty list disables tool calling. */
-export function createTools(specs: readonly LocalToolSpec[] = DEFAULT_TOOL_NAMES): Tool[] {
+export function createTools(specs: readonly LocalToolSpec[] = DEFAULT_TOOL_NAMES, limits = LOW_CONTEXT): Tool[] {
   return parseLocalTools(specs).map((name) => {
     const factory = factories.get(name);
     if (factory === undefined) {
       throw new Error(`Unknown tool "${name}". Available: ${listTools().join(', ')}.`);
     }
-    const tool = factory();
+    const tool = factory(limits);
     if (tool.definition.name !== name) {
       throw new Error(`Tool "${name}" has a mismatching function name.`);
     }

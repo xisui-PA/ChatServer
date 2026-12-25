@@ -2,6 +2,7 @@ import path from 'node:path';
 import { ChatServer } from './server';
 import { ChatServerOptions, ConfigError, LoadedConfig, loadConfig } from './config';
 import { getDefaultConfigDir } from './config-dir';
+import { resolveContextLimits } from './context-limits';
 
 /**
  * Options accepted by the `chatserver` executable.
@@ -9,6 +10,7 @@ import { getDefaultConfigDir } from './config-dir';
 interface CliOptions {
   configDir?: string;
   printConfig: boolean;
+  verbose: boolean;
   help: boolean;
 }
 
@@ -16,7 +18,7 @@ interface CliOptions {
  * Parses the CLI arguments accepted by the executable.
  */
 function parseArgs(argv: string[]): CliOptions {
-  const options: CliOptions = { printConfig: false, help: false };
+  const options: CliOptions = { printConfig: false, verbose: false, help: false };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -34,6 +36,8 @@ function parseArgs(argv: string[]): CliOptions {
         throw new Error('--config_dir requires a directory.');
       }
       options.configDir = value;
+    } else if (arg === '--verbose') {
+      options.verbose = true;
     } else if (arg === '--print-config') {
       options.printConfig = true;
     } else if (arg === '--help' || arg === '-h') {
@@ -80,10 +84,11 @@ async function tryLoadConfig(
  */
 async function tryCreateServer(
   options: ChatServerOptions,
-  configDir: string
+  configDir: string,
+  verbose: boolean
 ): Promise<ChatServer | undefined> {
   try {
-    const server = new ChatServer(options, configDir);
+    const server = new ChatServer(options, configDir, verbose);
     await server.start();
     return server;
   } catch (error) {
@@ -99,6 +104,8 @@ Options:
                           <messager>_ignore files.
                           Defaults to the per-user config folder.
       --print-config      Print the resolved configuration and exit
+      --verbose           Append message timing and decisions to
+                          chatserver-verbose.log in the config folder
   -h, --help              Show this help and exit
 
 Environment variables:
@@ -135,12 +142,13 @@ async function main(): Promise<void> {
   }
 
   if (cli.printConfig) {
+    const { mode, ...contextLimits } = resolveContextLimits(config.values.tokenUsageMode, config.values.contextLimits);
     console.log(
       JSON.stringify(
         {
           configPath: config.configPath,
           configDir,
-          config: config.values
+          config: { ...config.values, tokenUsageMode: mode, contextLimits }
         },
         null,
         2
@@ -154,7 +162,7 @@ async function main(): Promise<void> {
   }
   console.log(`[config] using ${config.configPath} (folder: ${configDir})`);
 
-  const server = await tryCreateServer(config.values, configDir);
+  const server = await tryCreateServer(config.values, configDir, cli.verbose);
   if (server === undefined) {
     return;
   }

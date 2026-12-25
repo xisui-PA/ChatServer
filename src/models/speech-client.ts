@@ -1,4 +1,4 @@
-import { MAX_AUDIO_BYTES, MAX_TTS_INPUT_CHARS } from '../limit';
+import { MAX_MEDIA_BYTES, MAX_TTS_INPUT_CHARS } from '../limit';
 import { AudioFile } from '../messagers/interface';
 import { ResponsesApiError, resolveModelTimeoutMs } from './responses-client';
 
@@ -42,7 +42,7 @@ export async function createSpeech(request: SpeechRequest): Promise<AudioFile> {
       await response.body?.cancel();
       throw new ResponsesApiError(`Speech request to ${url} failed with HTTP ${response.status}.`, response.status);
     }
-    if (Number(response.headers.get('content-length')) > MAX_AUDIO_BYTES || response.body === null) {
+    if (Number(response.headers.get('content-length')) > MAX_MEDIA_BYTES || response.body === null) {
       await response.body?.cancel();
       throw new ResponsesApiError('Speech response is missing or exceeds the audio size limit.', response.status);
     }
@@ -56,7 +56,7 @@ export async function createSpeech(request: SpeechRequest): Promise<AudioFile> {
           break;
         }
         size += chunk.value.byteLength;
-        if (size > MAX_AUDIO_BYTES) {
+        if (size > MAX_MEDIA_BYTES) {
           await reader.cancel();
           throw new ResponsesApiError('Speech response exceeds the audio size limit.', response.status);
         }

@@ -3,7 +3,7 @@ import {
   AUDIO_CLEANUP_RETRY_DELAY_MS,
   AUDIO_CONVERSION_STDERR_CHARS,
   AUDIO_CONVERSION_TIMEOUT_MS,
-  MAX_AUDIO_BYTES,
+  MAX_MEDIA_BYTES,
   MAX_TIMER_MS
 } from '../limit';
 import { spawn } from 'node:child_process';
@@ -86,8 +86,8 @@ export async function convertAudio(
   if (!command.includes('{input}') || !command.includes('{output}')) {
     throw new Error('audioConversionCmd must contain {input} and {output} placeholders.');
   }
-  if (!audio.data.byteLength || audio.data.byteLength > MAX_AUDIO_BYTES) {
-    throw new Error(`Audio conversion input must be nonempty and no larger than ${MAX_AUDIO_BYTES / (1024 * 1024)} MiB.`);
+  if (!audio.data.byteLength || audio.data.byteLength > MAX_MEDIA_BYTES) {
+    throw new Error(`Audio conversion input must be nonempty and no larger than ${MAX_MEDIA_BYTES / (1024 * 1024)} MiB.`);
   }
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'chatserver-audio-'));
   const extension = path.extname(audio.filename);
@@ -106,8 +106,8 @@ export async function convertAudio(
     } catch {
       throw new Error('audioConversionCmd did not create its {output} WAV file.');
     }
-    if (!stat.isFile() || stat.size < 44 || stat.size > MAX_AUDIO_BYTES) {
-      throw new Error(`Converted audio must be a nonempty WAV file no larger than ${MAX_AUDIO_BYTES / (1024 * 1024)} MiB.`);
+    if (!stat.isFile() || stat.size < 44 || stat.size > MAX_MEDIA_BYTES) {
+      throw new Error(`Converted audio must be a nonempty WAV file no larger than ${MAX_MEDIA_BYTES / (1024 * 1024)} MiB.`);
     }
     const data = await fs.readFile(outputPath);
     if (data.subarray(0, 4).toString('ascii') !== 'RIFF' || data.subarray(8, 12).toString('ascii') !== 'WAVE') {

@@ -1,4 +1,5 @@
-import { MAX_MODEL_TOOL_CALLS, MODEL_INPUT_TOKENS, TOOL_RESULT_TOKENS } from '../limit';
+import { LOW_CONTEXT } from '../context-limits';
+import { MAX_MODEL_TOOL_CALLS } from '../limit';
 import { getModelApiKey } from './credentials';
 import { findProvider, loadModels } from './model-store';
 import { parseModelReference } from './reference';
@@ -6,10 +7,10 @@ import { createResponse, ResponseCitation, ResponseItem, ResponseRequest, Respon
 import { ApiToolDefinition, ApiToolSpec, Tool } from '../tools/interface';
 import { parseApiTools } from '../tools/api';
 import { ToolRunner } from '../tools/runner';
-import { assertInputBudget, boundedText, modelInputTokens } from './input-budget';
+import { assertInputBudget, boundedSender, boundedText, modelInputTokens } from './input-budget';
 import { withModelRetries } from './retry';
 import { AudioFile, ImageFile } from '../messagers/interface';
-import { createTranscription, TranscriptionModel } from './transcriptions-client';
+import { createTranscription, createTranscriptionResult, TranscriptionModel, TranscriptionResult } from './transcriptions-client';
 import { createSpeech, SpeechModel } from './speech-client';
 import { generatedImages, ImageGenerationPolicy } from './image-generation';
 import { isObject, isRecord, isString } from '../type-guards';
@@ -53,11 +54,19 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
     private readonly modelId: string,
     private readonly apiKey: string,
     private readonly timeoutMs: number,
-    public readonly supportsImageToolResults = false
+    public readonly supportsImageToolResults = false,
+    private readonly limits = LOW_CONTEXT
   ) {}
 
   public transcribe(audio: AudioFile, signal?: AbortSignal): Promise<string> {
     return withModelRetries(() => createTranscription({
+      baseUrl: this.baseUrl, model: this.modelId, apiKey: this.apiKey,
+      audio, timeoutMs: this.timeoutMs, signal
+    }), signal);
+  }
+
+  public transcribeDetailed(audio: AudioFile, signal?: AbortSignal): Promise<TranscriptionResult> {
+    return withModelRetries(() => createTranscriptionResult({
       baseUrl: this.baseUrl, model: this.modelId, apiKey: this.apiKey,
       audio, timeoutMs: this.timeoutMs, signal
     }), signal);
@@ -76,9 +85,9 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
   ): Promise<string> {
     const localTools = options.localTools ?? [];
     const configured = parseApiTools(options.apiTools ?? []);
-    const imageGeneration = options.imageGeneration ?? new ImageGenerationPolicy({}, configured);
+    const imageGeneration = options.imageGeneration ?? new ImageGenerationPolicy({}, configured, this.limits.mode);
     const apiTools = imageGeneration.tools(configured);
-    assertInputBudget(input, instructions, [...localTools.map((tool) => tool.definition), ...apiTools]);
+    assertInputBudget(input, instructions, [...localTools.map((tool) => tool.definition), ...apiTools], this.limits.modelInputTokens);
     const generated: GeneratedImageState = { images: [], output: [] };
     const generation = { ...options, localTools, apiTools, imageGeneration, generated };
     const result = await withModelRetries(() => this.generateOnce(input, instructions, signal, generation), signal);
@@ -142,7 +151,7 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
     generated: GeneratedImageState,
     onGeneratedImages?: GenerationOptions['onGeneratedImages']
   ): Promise<ResponseResult & { images: readonly ImageFile[] }> {
-    const runner = new ToolRunner(localTools);
+    const runner = new ToolRunner(localTools, this.limits.maxToolOutputChars);
     const initial: ResponseItem[] = [
       ...(isString(input) ? [{ role: 'user', content: input }] : input),
       ...generated.output
@@ -162,18 +171,25 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
     for (let round = 0; round <= MAX_MODEL_TOOL_CALLS; round += 1) {
       signal.throwIfAborted();
       let history = [...initial, ...turns.flat()];
+      let inputTokens = modelInputTokens(history, instructions, definitions);
       // Remove entire completed rounds, keeping calls paired with their results.
-      while (turns.length > 1 && modelInputTokens(history, instructions, definitions) > MODEL_INPUT_TOKENS) {
+      while (turns.length > 1 && inputTokens > this.limits.modelInputTokens) {
         turns.shift();
         history = [...initial, ...turns.flat()];
+        inputTokens = modelInputTokens(history, instructions, definitions);
       }
-      if (modelInputTokens(history, instructions, definitions) > MODEL_INPUT_TOKENS) {
+      if (inputTokens > this.limits.modelInputTokens) {
         turns.length = 0;
         history = [...initial, { role: 'user', content: 'Tool history exceeded the input budget. Answer from the conversation and report that the tool results could not be retained.' }];
         usedCalls = MAX_MODEL_TOOL_CALLS;
         usedApiCalls = MAX_MODEL_TOOL_CALLS;
+        // Direct callers may have used the entire window before the first tool call.
+        // Keep the original input and disable tools even when the extra notice cannot fit.
+        if (modelInputTokens(history, instructions, definitions) > this.limits.modelInputTokens) {
+          history = initial;
+        }
+        assertInputBudget(history, instructions, definitions, this.limits.modelInputTokens);
       }
-      assertInputBudget(history, instructions, definitions);
       let available = [
         ...(usedCalls < MAX_MODEL_TOOL_CALLS ? localDefinitions : []),
         ...(usedApiCalls < MAX_MODEL_TOOL_CALLS ? apiTools : [])
@@ -186,8 +202,12 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
       // A reserved slot plus max_tool_calls=1 bounds image charges before execution.
       // On a network error the slot stays consumed because provider execution is unknown.
       let result: ResponseResult;
-      try {
+      if (signal.aborted) {
+        // Cancellation during the quota write happened before any provider request.
+        await reservation?.finish(0);
         signal.throwIfAborted();
+      }
+      try {
         result = await createResponse({
           baseUrl: this.baseUrl,
           model: this.modelId,
@@ -264,20 +284,26 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
           throw new Error('Model returned a malformed or duplicate function call.');
         }
         callIds.add(call.call_id);
+        const resultTokenBudget = Math.max(0, this.limits.modelInputTokens - modelInputTokens([
+          ...history, ...turn, ...(imageParts.length > 0 ? [{ role: 'user', content: imageParts }] : []),
+          { type: 'function_call_output', call_id: call.call_id, output: '' }
+        ], instructions, definitions));
         const toolOutput = usedCalls < MAX_MODEL_TOOL_CALLS
-          ? await runner.execute(call.name, call.arguments, signal)
+          ? await runner.execute(call.name, call.arguments, signal, {
+            resultTokenBudget, imageTokenBudget: Math.max(0, resultTokenBudget - this.limits.toolResultTokens)
+          })
           : { output: JSON.stringify({ ok: false, error: 'Tool budget exhausted; answer using existing results.' }), images: [] };
         usedCalls += 1;
         const content: Record<string, unknown>[] = [];
         for (const image of toolOutput.images) {
           content.push({ type: 'input_text', text: JSON.stringify({
-            imageId: image.id, messageId: image.messageId, senderId: image.senderId,
-            senderName: image.senderName, timestamp: image.timestamp,
-            origin: image.origin, deliveryStatus: image.deliveryStatus
+            imageId: image.id, messageId: image.messageId, ...boundedSender(image, this.limits), timestamp: image.timestamp,
+            origin: image.origin, deliveryStatus: image.deliveryStatus,
+            videoId: image.videoId, videoTimestampSeconds: image.videoTimestampSeconds
           }) });
           content.push({ type: 'input_image', image_url: image.dataUrl, detail: 'auto' });
         }
-        const text = boundedText(toolOutput.output, TOOL_RESULT_TOKENS);
+        const text = boundedText(toolOutput.output, this.limits.toolResultTokens);
         if (this.supportsImageToolResults && content.length > 0) {
           turn.push({ type: 'function_call_output', call_id: call.call_id,
             output: [{ type: 'input_text', text }, ...content] });
@@ -301,7 +327,8 @@ export class ModelRegistry {
 
   public static async load(
     configDir: string,
-    references: readonly string[]
+    references: readonly string[],
+    limits = LOW_CONTEXT
   ): Promise<ModelRegistry> {
     const registry = new ModelRegistry();
     if (references.length === 0) {
@@ -325,7 +352,7 @@ export class ModelRegistry {
         keys.set(provider.provider, apiKey);
       }
       registry.models.set(reference, new ProviderModel(
-        provider.baseUrl, model.id, apiKey, resolveModelTimeoutMs(provider.timeoutMs), model.supportsImageToolResults ?? false
+        provider.baseUrl, model.id, apiKey, resolveModelTimeoutMs(provider.timeoutMs), model.supportsImageToolResults ?? false, limits
       ));
     }
     return registry;

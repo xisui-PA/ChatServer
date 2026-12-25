@@ -1,4 +1,5 @@
-import { DEFAULT_DAILY_IMAGE_GEN_LIMIT, DEFAULT_IMAGE_HEIGHT_LIMIT, DEFAULT_IMAGE_WIDTH_LIMIT, MAX_MEMORY_TOKEN_LIMIT, MIN_MEMORY_TOKEN_LIMIT } from './limit';
+import { ContextLimits, ContextOverrides, DEFAULT_TOKEN_USAGE_MODE, resolveContextLimits, TokenUsageMode } from './context-limits';
+import { DEFAULT_IMAGE_SIZE, MIN_MEMORY_TOKEN_LIMIT, MAX_VIDEO_FRAMES_PER_MINUTE } from './limit';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import { hasFilter, listFilters } from './filters/registry';
@@ -8,14 +9,20 @@ import { parseLocalTools } from './tools/registry';
 import { ApiToolDefinition, ApiToolSpec, LocalToolSpec } from './tools/interface';
 import { parseApiTools } from './tools/api';
 import { parseImageDimension } from './models/image-generation';
+import { parseImageGenLimits } from './models/image-generation-quota';
 import { isBoolean, isNumber, isRecord, isString } from './type-guards';
 
 /** Configuration for a registered messager implementation. */
+export interface ModelReplierSpec {
+  model: string;
+  maxVideoFramesPerMinute?: number;
+}
+
 export interface MessagerSpec {
   /** Registered messager name, e.g. `wechat`. */
   name: string;
   /** Reply model reference in <provider>/<model id> format. */
-  replier: string;
+  replier: string | ModelReplierSpec;
   /** Optional identity, tone, and conversational style for the replier. */
   persona?: string;
   /** Per-conversation budget shared by memory notes and confirmed replies. */
@@ -28,12 +35,14 @@ export interface MessagerSpec {
   apiTools?: readonly ApiToolSpec[];
   /** Enable provider-hosted image generation; omitted detects image_generation in apiTools. */
   imageGeneration?: boolean;
-  /** Maximum generated image width in pixels; defaults to 1024. */
+  /** Maximum generated image width in pixels. Defaults to the token usage mode’s image size. */
   imageWidthLimit?: number;
-  /** Maximum generated image height in pixels; defaults to 1024. */
+  /** Maximum generated image height in pixels. Defaults to the token usage mode’s image size. */
   imageHeightLimit?: number;
-  /** Shared daily generated-image allowance; defaults to 10, zero disables generation. */
+  /** Optional daily allowance in place of the weekly allowance. Zero disables generation. */
   dailyImageGenLimit?: number;
+  /** Shared weekly allowance, defaulting to 70. Zero disables generation. */
+  weeklyImageGenLimit?: number;
   /** Options passed to the messager factory. */
   options?: Readonly<Record<string, unknown>>;
 }
@@ -44,6 +53,8 @@ export interface FilterSpec {
   type: string;
   /** Required for type "model": <provider>/<model id>. */
   model?: string;
+  /** Positive integer video sampling limit for this filter model; defaults to 4. */
+  maxVideoFramesPerMinute?: number;
   /** Options passed to the filter factory. */
   options?: Readonly<Record<string, unknown>>;
 }
@@ -82,6 +93,8 @@ export interface ChatDefinition {
  * Structure of config.json, used to create the chat server.
  */
 export interface ChatServerOptions {
+  tokenUsageMode?: TokenUsageMode;
+  contextLimits?: ContextOverrides;
   /** Chat pipelines served by this process. */
   chats: readonly ChatDefinition[];
 }
@@ -90,6 +103,7 @@ export interface ChatServerOptions {
  * Values used when the config file does not specify an option.
  */
 export const DEFAULT_CONFIG: ChatServerOptions = {
+  tokenUsageMode: DEFAULT_TOKEN_USAGE_MODE,
   chats: []
 };
 
@@ -180,7 +194,7 @@ function parseSpecFields(value: unknown, where: string): {
     );
   }
 
-  warnUnknownKeys(value, ['type', 'model', 'options'], where);
+  warnUnknownKeys(value, ['type', 'model', 'maxVideoFramesPerMinute', 'options'], where);
 
   if (!isString(value.type) || value.type.trim() === '') {
     throw new ConfigError(`${where}: "type" must be a non-empty string.`);
@@ -208,6 +222,25 @@ function modelReference(value: unknown, where: string): string {
   return reference;
 }
 
+export function parseVideoFrameRate(value: unknown = MAX_VIDEO_FRAMES_PER_MINUTE, where = 'maxVideoFramesPerMinute'): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new ConfigError(`${where} must be a positive safe integer.`);
+  }
+  return value;
+}
+
+function parseReplier(value: unknown, where: string): string | ModelReplierSpec {
+  if (isString(value)) {
+    return modelReference(value, where);
+  }
+  if (!isRecord(value)) {
+    throw new ConfigError(`${where} must be a model reference or an object with model and optional maxVideoFramesPerMinute.`);
+  }
+  warnUnknownKeys(value, ['model', 'maxVideoFramesPerMinute'], where);
+  return { model: modelReference(value.model, `${where}.model`),
+    maxVideoFramesPerMinute: parseVideoFrameRate(value.maxVideoFramesPerMinute, `${where}.maxVideoFramesPerMinute`) };
+}
+
 /** Parses a numeric image dimension and reports errors against its config field. */
 function imageDimensionLimit(value: unknown, fallback: number, where: string): number {
   try {
@@ -218,7 +251,7 @@ function imageDimensionLimit(value: unknown, fallback: number, where: string): n
 }
 
 /** Parses the chat transport and its bound reply model. */
-function parseMessagerSpec(value: unknown, where: string): MessagerSpec {
+function parseMessagerSpec(value: unknown, where: string, limits: ContextLimits): MessagerSpec {
   if (!isRecord(value)) {
     throw new ConfigError(`${where} must be an object with "name", "replier", and optional "options".`);
   }
@@ -226,7 +259,7 @@ function parseMessagerSpec(value: unknown, where: string): MessagerSpec {
     throw new ConfigError(`${where}.tools has been replaced by localTools; rename it and use apiTools for provider-hosted tools.`);
   }
   warnUnknownKeys(value, ['name', 'replier', 'persona', 'memoryTokenLimit', 'mainAccount', 'localTools', 'apiTools',
-    'imageGeneration', 'imageWidthLimit', 'imageHeightLimit', 'dailyImageGenLimit', 'options'], where);
+    'imageGeneration', 'imageWidthLimit', 'imageHeightLimit', 'dailyImageGenLimit', 'weeklyImageGenLimit', 'options'], where);
   if (!isString(value.name) || !value.name.trim()) {
     throw new ConfigError(`${where}: "name" must be a non-empty registered messager name.`);
   }
@@ -238,8 +271,8 @@ function parseMessagerSpec(value: unknown, where: string): MessagerSpec {
   const persona = (value.persona as string | undefined)?.trim();
   const memoryTokenLimit = value.memoryTokenLimit;
   if (memoryTokenLimit !== undefined && (!isNumber(memoryTokenLimit) || !Number.isInteger(memoryTokenLimit) ||
-    memoryTokenLimit < MIN_MEMORY_TOKEN_LIMIT || memoryTokenLimit > MAX_MEMORY_TOKEN_LIMIT)) {
-    throw new ConfigError(`${where}.memoryTokenLimit must be an integer between ${MIN_MEMORY_TOKEN_LIMIT} and ${MAX_MEMORY_TOKEN_LIMIT}.`);
+    memoryTokenLimit < MIN_MEMORY_TOKEN_LIMIT || memoryTokenLimit > limits.maxMemoryTokenLimit)) {
+    throw new ConfigError(`${where}.memoryTokenLimit must be an integer between ${MIN_MEMORY_TOKEN_LIMIT} and ${limits.maxMemoryTokenLimit} for the configured modelInputTokens and maxMemoryTokenLimit.`);
   }
   if (value.mainAccount !== undefined &&
     (!isString(value.mainAccount) || !value.mainAccount.trim())) {
@@ -249,11 +282,14 @@ function parseMessagerSpec(value: unknown, where: string): MessagerSpec {
   if (value.imageGeneration !== undefined && !isBoolean(value.imageGeneration)) {
     throw new ConfigError(`${where}.imageGeneration must be a boolean.`);
   }
-  const imageWidthLimit = imageDimensionLimit(value.imageWidthLimit, DEFAULT_IMAGE_WIDTH_LIMIT, `${where}.imageWidthLimit`);
-  const imageHeightLimit = imageDimensionLimit(value.imageHeightLimit, DEFAULT_IMAGE_HEIGHT_LIMIT, `${where}.imageHeightLimit`);
-  const dailyImageGenLimit = value.dailyImageGenLimit === undefined ? DEFAULT_DAILY_IMAGE_GEN_LIMIT : value.dailyImageGenLimit;
-  if (!isNumber(dailyImageGenLimit) || !Number.isSafeInteger(dailyImageGenLimit) || dailyImageGenLimit < 0) {
-    throw new ConfigError(`${where}.dailyImageGenLimit must be a nonnegative safe integer.`);
+  const defaultSize = DEFAULT_IMAGE_SIZE[limits.mode];
+  const imageWidthLimit = imageDimensionLimit(value.imageWidthLimit, defaultSize.width, `${where}.imageWidthLimit`);
+  const imageHeightLimit = imageDimensionLimit(value.imageHeightLimit, defaultSize.height, `${where}.imageHeightLimit`);
+  let imageGenLimits;
+  try {
+    imageGenLimits = parseImageGenLimits(value.dailyImageGenLimit, value.weeklyImageGenLimit);
+  } catch (error) {
+    throw new ConfigError(`${where}.${(error as Error).message}`);
   }
   if (!hasMessager(name)) {
     throw new ConfigError(
@@ -280,9 +316,9 @@ function parseMessagerSpec(value: unknown, where: string): MessagerSpec {
       throw new ConfigError(`${where}.${(error as Error).message}`);
     }
   }
-  return { name, replier: modelReference(value.replier, `${where}.replier`), persona,
+  return { name, replier: parseReplier(value.replier, `${where}.replier`), persona,
     memoryTokenLimit: memoryTokenLimit as number | undefined, mainAccount, options, localTools, apiTools,
-    imageGeneration: value.imageGeneration as boolean | undefined, imageWidthLimit, imageHeightLimit, dailyImageGenLimit };
+    imageGeneration: value.imageGeneration as boolean | undefined, imageWidthLimit, imageHeightLimit, ...imageGenLimits };
 }
 
 /** Parses a filter specification and validates its registered name. */
@@ -295,10 +331,14 @@ function parseFilterSpec(value: unknown, where: string): FilterSpec {
     );
   }
   if (filter.type === 'model') {
-    return { ...filter, model: modelReference(isRecord(value) ? value.model : undefined, `${where}.model`) };
+    return { ...filter, model: modelReference(isRecord(value) ? value.model : undefined, `${where}.model`),
+      maxVideoFramesPerMinute: parseVideoFrameRate(isRecord(value) ? value.maxVideoFramesPerMinute : undefined, `${where}.maxVideoFramesPerMinute`) };
   }
   if (isRecord(value) && value.model !== undefined) {
     throw new ConfigError(`${where}: "model" is only supported for type "model".`);
+  }
+  if (isRecord(value) && value.maxVideoFramesPerMinute !== undefined) {
+    throw new ConfigError(`${where}: maxVideoFramesPerMinute is only supported for model filters.`);
   }
   return filter;
 }
@@ -342,7 +382,7 @@ function parseTtsSpec(value: unknown, where: string): TtsSpec {
 /**
  * Validates one entry of the `chats` array.
  */
-function parseChat(value: unknown, index: number): ChatDefinition {
+function parseChat(value: unknown, index: number, limits: ContextLimits): ChatDefinition {
   const where = `chats[${index}]`;
 
   if (!isRecord(value)) {
@@ -351,7 +391,7 @@ function parseChat(value: unknown, index: number): ChatDefinition {
 
   warnUnknownKeys(value, ['messager', 'filters', 'stt', 'tts'], where);
 
-  const messager = parseMessagerSpec(value.messager, `${where}.messager`);
+  const messager = parseMessagerSpec(value.messager, `${where}.messager`, limits);
 
   const filtersValue = value.filters ?? [];
   if (!Array.isArray(filtersValue)) {
@@ -376,16 +416,34 @@ function validateConfig(input: unknown, configPath: string): ChatServerOptions {
   }
 
   const record = input as Record<string, unknown>;
-  warnUnknownKeys(record, ['$schema', ...Object.keys(DEFAULT_CONFIG)], configPath);
+  warnUnknownKeys(record, ['$schema', 'contextLimits', ...Object.keys(DEFAULT_CONFIG)], configPath);
 
-  const config: ChatServerOptions = { ...DEFAULT_CONFIG };
+  const mode = record.tokenUsageMode === undefined ? DEFAULT_TOKEN_USAGE_MODE : record.tokenUsageMode;
+  if (mode !== 'low' && mode !== 'high' && mode !== 'xhigh') {
+    throw new ConfigError('tokenUsageMode must be low, high, or xhigh.');
+  }
+  if (record.contextLimits !== undefined && !isRecord(record.contextLimits)) {
+    throw new ConfigError('contextLimits must be an object.');
+  }
+  const contextLimits = record.contextLimits === undefined ? undefined : { ...record.contextLimits };
+  if (contextLimits && 'videoTranscriptTokens' in contextLimits) {
+    console.warn('Ignoring contextLimits.videoTranscriptTokens. All modes use the low transcript budget.');
+    delete contextLimits.videoTranscriptTokens;
+  }
+  const config: ChatServerOptions = { ...DEFAULT_CONFIG, tokenUsageMode: mode, contextLimits };
+  let limits: ContextLimits;
+  try {
+    limits = resolveContextLimits(mode, config.contextLimits);
+  } catch (error) {
+    throw new ConfigError((error as Error).message);
+  }
 
   if (record.chats !== undefined) {
     if (!Array.isArray(record.chats)) {
       throw new ConfigError(`${configPath}: "chats" must be an array.`);
     }
 
-    config.chats = record.chats.map((chat, index) => parseChat(chat, index));
+    config.chats = record.chats.map((chat, index) => parseChat(chat, index, limits));
   }
 
   return config;

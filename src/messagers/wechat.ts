@@ -1,5 +1,5 @@
 import {
-  MAX_AUDIO_BYTES,
+  MAX_MEDIA_BYTES,
   MAX_IMAGE_BYTES,
   MAX_SSE_ERROR_BYTES,
   MAX_SSE_FRAME_CHARS,
@@ -17,13 +17,14 @@ import {
   WECHAT_SEND_CANCEL_TIMEOUT_MS,
   WECHAT_SEND_TIMEOUT_MS
 } from '../limit';
-import { AudioFile, AudioLoadResult, ImageLoadResult, IncomingMessage, MessageHandler, MessagerAdapter, MessagerStatus, OutgoingMessage } from './interface';
+import { AudioFile, AudioLoadResult, ImageLoadResult, IncomingMessage, IncomingVideo, MessageHandler, MessageQuote, MessagerAdapter, MessagerStatus, OutgoingMessage, VideoLoadResult, VideoSource } from './interface';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ImageUnavailableError, imageDataUrl } from './images';
 import { audioExtension, audioFile } from './audio';
 import { MediaUnavailableError } from './media';
 import { isBoolean, isNumber, isRecord, isString } from '../type-guards';
+import { Trace, traceId } from '../verbose-log';
 
 /** Options for the agent-wechat v2.1 event-stream adapter. */
 export interface WechatMessagerOptions {
@@ -36,7 +37,7 @@ export interface WechatMessagerOptions {
   accountId?: string;
   /** Optional list of thread IDs to monitor. Omit to monitor all threads. */
   chatIds?: readonly string[];
-  /** Base delay before reconnecting an interrupted event stream. Defaults to 1000 ms; doubles per failure. */
+  /** Base delay before reconnecting an interrupted event stream. Defaults to 60000 ms; doubles per failure. */
   reconnectIntervalMs?: number;
   /** Timeout for REST requests and for SSE connect/idle waits. Defaults to 30000 ms. */
   timeoutMs?: number;
@@ -88,6 +89,8 @@ interface StreamEvent {
   cursor: string;
   kind: string;
   data: Record<string, unknown>;
+  /** Daemon event time for diagnostics only. Never used for ordering or eligibility. */
+  eventAt?: number;
 }
 
 /** One complete SSE frame; comments and partial lines never dispatch. */
@@ -100,6 +103,8 @@ interface SseFrame {
 /** NativeMessage fields used by this adapter; other fields are ignored. */
 interface NativeMessage {
   id: string;
+  serverId?: string;
+  quote?: MessageQuote;
   accountId: string;
   threadId: string;
   senderId: string | null;
@@ -147,14 +152,15 @@ const IMAGE_VARIANTS = ['original', 'standard', 'thumbnail'];
 const VOICE_VARIANTS = ['normal', 'encoded'];
 const EVENT_CURSOR_PATTERN = /^(0|[1-9][0-9]{0,18})$/;
 
-/** Trims one optional name field; blank values never win. */
-function trimmedName(value: unknown): string | undefined {
+/** Trims an optional text field, treating blank values as absent. */
+function trimmedText(value: unknown): string | undefined {
   return isString(value) ? value.trim() || undefined : undefined;
 }
 
 /** Never pass raw image/voice message content to models as the message body. */
 function messageText(message: NativeMessage): string {
-  return message.type === 3 ? '[Image]' : message.type === 34 ? '[Voice]' : message.body ?? '';
+  return message.type === 3 ? '[Image]' : message.type === 34 ? '[Voice]' :
+    message.type === 43 ? '[Video]' : message.body ?? '';
 }
 
 /** Resolves a message time; a null or unparsable value cannot be ordered against the cutoff. */
@@ -221,6 +227,71 @@ function parsePage(value: unknown, label: string): NativePage {
   };
 }
 
+/** Merge readable quote fields under the existing quote text budget. Never forward raw card metadata. */
+function quoteText(value: Record<string, unknown>): string | undefined {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  function append(field: unknown): void {
+    const text = trimmedText(field);
+    if (text && !seen.has(text)) {
+      parts.push(text);
+      seen.add(text);
+      for (const line of text.split('\n')) {
+        seen.add(line.trim());
+      }
+    }
+  }
+  append(value.embeddedText);
+  if (isRecord(value.embeddedLink)) {
+    append(value.embeddedLink.title);
+    append(value.embeddedLink.description);
+    append(value.embeddedLink.url);
+  }
+  // Summaries can wrap a card or a list of entries. Only include display fields.
+  function summaryFields(summary: unknown, depth: number): void {
+    if (depth > 4) {
+      return;
+    }
+    if (Array.isArray(summary)) {
+      for (const entry of summary) {
+        summaryFields(entry, depth + 1);
+      }
+    } else if (isRecord(summary)) {
+      for (const [key, field] of Object.entries(summary)) {
+        if (isRecord(field) || Array.isArray(field)) {
+          summaryFields(field, depth + 1);
+        } else if (/^(title|description|summary|text|content|body|name|displayName|nickname|organization|label|appName|url|address|remark|comment)$/i.test(key)) {
+          append(field);
+        }
+      }
+    }
+  }
+  summaryFields(value.embeddedSummary, 0);
+  return parts.join('\n') || undefined;
+}
+
+/** Only the excerpt embedded in the reply is available, including for older originals. */
+function parseQuote(value: unknown, imageId?: string): MessageQuote | undefined {
+  if (!isRecord(value) || !isNumber(value.type) || !Number.isSafeInteger(value.type)) {
+    return undefined;
+  }
+  const types: Record<number, string> = {
+    1: 'text', 3: 'image', 34: 'voice', 42: 'contact', 43: 'video', 47: 'sticker', 48: 'location', 49: 'app'
+  };
+  const apps: Record<number, string> = { 5: 'link', 6: 'file', 19: 'history', 57: 'reply' };
+  const type = value.type === 49 && isNumber(value.appMessageType) ? apps[value.appMessageType] ?? 'app' : types[value.type];
+  const author = {
+    type, senderId: trimmedText(value.senderId), senderName: trimmedText(value.senderName),
+    isSelf: value.direction === 'outgoing' ? true : value.direction === 'incoming' ? false : undefined
+  };
+  if (value.state === 'recalled' || value.state === 'unsupported' || value.state === 'missing') {
+    return { ...author, state: value.state };
+  }
+  const text = quoteText(value);
+  const embeddedImage = value.embeddedImage === true ? imageId : undefined;
+  return { ...author, state: text || embeddedImage ? 'embedded' : 'missing', text, imageId: embeddedImage };
+}
+
 /** Parses the readable fields of one saved message. */
 function parseMessage(value: unknown, account: string, threadId: string): NativeMessage {
   if (!isRecord(value) || !isString(value.id) || !value.id ||
@@ -235,8 +306,13 @@ function parseMessage(value: unknown, account: string, threadId: string): Native
   if (value.createdAt !== null && !Number.isFinite(Date.parse(value.createdAt))) {
     throw new Error('Unexpected WeChat message time.');
   }
+  const appReply = value.type === 49 && value.appMessageType === 57;
+  const otherCard = value.type === 49 && (value.appMessageType ?? 57) !== 57;
+  const quote = otherCard || value.recall ? undefined : parseQuote(value.quote, value.type === 49 ? `image:${value.id}` : undefined);
   return {
     id: value.id,
+    serverId: value.recall ? undefined : trimmedText(value.serverId),
+    quote: quote ?? (appReply && !value.recall ? { state: 'missing' } : undefined),
     accountId: value.accountId,
     threadId: value.threadId,
     senderId: value.senderId,
@@ -275,8 +351,8 @@ function parseMediaAsset(value: unknown, account: string, messageId: string): Me
 }
 
 /** Media copy preference for the best available quality of each supported kind. */
-function variantRank(kind: 'image' | 'voice', asset: MediaAssetInfo): number {
-  const order = kind === 'image' ? IMAGE_VARIANTS : VOICE_VARIANTS;
+function variantRank(kind: 'image' | 'voice' | 'video', asset: MediaAssetInfo): number {
+  const order = kind === 'image' ? IMAGE_VARIANTS : kind === 'voice' ? VOICE_VARIANTS : ['normal'];
   const variant = asset.actualVariant ?? asset.variant;
   const index = order.indexOf(variant);
   return index === -1 ? order.length : index;
@@ -509,7 +585,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
   private lastError?: string;
   private lastErrorAt?: string;
 
-  public constructor(token: string, private readonly options: WechatMessagerOptions = {}) {
+  public constructor(token: string, private readonly options: WechatMessagerOptions = {}, private readonly trace?: Trace) {
     this.token = token.trim();
     if (!this.token) {
       throw new Error('WeChat bearer token must not be empty.');
@@ -538,6 +614,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     this.streamAbort = new AbortController();
     this.startedAt = Date.now();
     this.handler = handler;
+    this.trace?.('wechat resolving account');
     try {
       this.adoptAccount(await this.readAccount(), true);
     } catch (error) {
@@ -596,7 +673,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
           await this.sendMedia(message, account, accountPath, destination, 'image', image, signal);
         }
         if (reply.text.trim()) {
-          await this.sendText(message, account, accountPath, destination, reply.text, signal);
+          await this.sendText(message, account, accountPath, destination, reply.text, reply.quoteMessageId, signal);
         }
         return;
       }
@@ -604,11 +681,15 @@ export class WechatMessagerAdapter implements MessagerAdapter {
         await this.sendMedia(message, account, accountPath, destination, 'voice', voice, signal);
         return;
       }
-      await this.sendText(message, account, accountPath, destination, reply.text, signal);
+      await this.sendText(message, account, accountPath, destination, reply.text, reply.quoteMessageId, signal);
     });
     // A failed attempt must not poison the queue or cause an automatic retry.
     this.sending = send.catch(() => {});
     return send;
+  }
+
+  public getAccountScope(): readonly [string, string | undefined] {
+    return [this.baseUrl, this.account ?? this.options.accountId?.trim()];
   }
 
   public getStatus(): MessagerStatus {
@@ -664,6 +745,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
       // inherit another account's event cursor or message window.
       this.startedAt = Date.now();
     }
+    this.trace?.(`wechat account ${initial ? 'ready' : 'changed'} cutoff=${new Date(this.startedAt).toISOString()}`);
     this.names.clear();
     this.seen.clear();
     this.after = undefined;
@@ -760,6 +842,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
           // Capture the login first: a switch or shutdown during the lookup means the
           // tail it returns belongs to a session this loop must not use.
           this.after = await this.readCurrentCursor(this.identity);
+          this.trace?.(`wechat starting at current tail cursor=${this.after}`);
         }
         if (this.handler === undefined) {
           return;
@@ -780,6 +863,10 @@ export class WechatMessagerAdapter implements MessagerAdapter {
           continue;
         }
         this.recordFailure(error);
+        const reason = error instanceof EventCursorExpiredError ? 'cursor expired' :
+          error instanceof WechatRequestError ? `HTTP ${error.status}` :
+            error instanceof Error && error.name === 'AbortError' ? 'aborted' : 'see console';
+        this.trace?.(`wechat stream failed after=${this.after ?? 'unset'} reason=${reason}`);
         if (error instanceof EventCursorExpiredError) {
           // The daemon no longer retains events after this cursor. Rebase at the current
           // tail and intentionally skip the missed window instead of replaying history.
@@ -814,6 +901,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
       throw new Error('WeChat event stream has no checkpoint.');
     }
     const checkpoint = parseEventCursor(this.after, 'event cursor');
+    this.trace?.(`wechat connecting after=${checkpoint}`);
     const controller = new AbortController();
     this.operations.add(controller);
     let connectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -821,6 +909,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     let reason: string | undefined;
     const expire = (label: string) => {
       reason = label;
+      this.trace?.(`wechat ${label}`);
       controller.abort();
     };
     connectTimer = setTimeout(() => expire('connect timed out'), this.timeout);
@@ -835,6 +924,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
       clearTimeout(connectTimer);
       connectTimer = undefined;
       if (!response.ok) {
+        this.trace?.(`wechat stream HTTP ${response.status}`);
         const detail = await this.streamError(response, controller.signal);
         if (detail.code === 'event_cursor_expired') {
           throw new EventCursorExpiredError();
@@ -847,6 +937,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
         throw new Error('Unexpected WeChat event stream response.');
       }
       this.lastStreamConnectedAt = new Date().toISOString();
+      this.trace?.(`wechat connected after=${checkpoint}`);
       this.lastStreamActivityAt = this.lastStreamConnectedAt;
       // A reconnect can miss updates while detached. Read each pending operation once;
       // this is fire-and-forget so frame dispatch never waits on a status read.
@@ -869,7 +960,9 @@ export class WechatMessagerAdapter implements MessagerAdapter {
           }
           resetIdle();
           this.noteStreamActivity();
-          for (const frame of parser.push(decoder.decode(chunk.value, { stream: true }))) {
+          const frames = parser.push(decoder.decode(chunk.value, { stream: true }));
+          this.trace?.(`wechat stream bytes=${chunk.value.byteLength} frames=${frames.length}`);
+          for (const frame of frames) {
             // Reading and dispatching may outlast the idle deadline; heartbeat comments
             // stay queued in the socket and the next read refreshes the deadline.
             if (idleTimer !== undefined) {
@@ -915,6 +1008,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     if (frame.event !== undefined && frame.event !== 'message') {
       if (frame.event !== 'error') {
         // Named events other than errors carry no messages and are not checkpoints.
+        this.trace?.('wechat ignored named event');
         return;
       }
       let code: string | undefined;
@@ -945,10 +1039,23 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     // A reconnect replays from the prior checkpoint; already-covered cursors are
     // skipped and the checkpoint never moves backwards.
     if (cursorCovered(cursor, this.after)) {
+      this.trace?.(`wechat skipped replay cursor=${cursor} checkpoint=${this.after}`);
       return;
     }
+    const event: StreamEvent = { cursor, kind: value.kind, data: value.data };
+    if (this.trace) {
+      const created = isString(value.createdAt) ? Date.parse(value.createdAt) : NaN;
+      const kind = ['message.committed', 'account.updated', 'send.updated', 'job.updated'].includes(value.kind)
+        ? value.kind : 'other';
+      if (Number.isFinite(created)) {
+        event.eventAt = created;
+      }
+      const timing = event.eventAt === undefined ? 'eventAt=unknown' :
+        `eventAt=${new Date(created).toISOString()} eventAgeMs=${Date.now() - created}`;
+      this.trace(`wechat ${kind} cursor=${cursor} ${timing}`);
+    }
     const origin = this.identity;
-    await this.handleEvent({ cursor, kind: value.kind, data: value.data });
+    await this.handleEvent(event);
     // A switch, re-login, or shutdown while the event was handled invalidates this
     // reader: its cursor belongs to the previous login, and any frame still queued
     // behind it may describe the previous account's conversation. Drop the connection
@@ -958,6 +1065,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
       throw new AccountChangedError();
     }
     this.after = cursor;
+    this.trace?.(`wechat checkpoint cursor=${cursor}`);
     // Only a successfully handled event proves the receive path is healthy.
     this.failures = 0;
   }
@@ -1022,11 +1130,14 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     }
     // Filter before any message read so ignored threads cost no requests.
     if (this.options.chatIds !== undefined && !this.options.chatIds.includes(threadId)) {
+      this.trace?.(`wechat skipped cursor=${event.cursor} reason=chatIds`);
       return;
     }
     if (this.seenMessage(threadId, messageId)) {
+      this.trace?.(`wechat skipped cursor=${event.cursor} reason=duplicate`);
       return;
     }
+    this.trace?.(`wechat reading cursor=${event.cursor} thread=${traceId(threadId)} message=${traceId('message:' + messageId)}`);
     const account = this.accountId;
     let value: unknown;
     try {
@@ -1038,6 +1149,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
         // stalled behind it until the daemon's retention window closes.
         this.rememberId(threadId, messageId);
         this.lastEventAt = new Date().toISOString();
+        this.trace?.(`wechat skipped cursor=${event.cursor} reason=HTTP ${error.status}`);
         console.warn(`[wechat] skipping message ${messageId} in ${threadId}: ` +
           `the daemon no longer has the row (HTTP ${error.status}).`);
         return;
@@ -1056,11 +1168,17 @@ export class WechatMessagerAdapter implements MessagerAdapter {
       throw new Error('Unexpected WeChat message event identity.');
     }
     const time = messageTime(message);
+    this.trace?.(`wechat read cursor=${event.cursor} type=${message.type} direction=${message.direction} ` +
+      `sourceAt=${time === undefined ? 'unknown' : new Date(time).toISOString()}` +
+      (time !== undefined && event.eventAt !== undefined ? ` sourceToEventMs=${event.eventAt - time}` : ''));
     // A live event never consults a per-thread watermark, so distinct IDs with equal or
     // out-of-order source times are not dropped. The startup cutoff still applies, and an
     // undated row cannot be ordered against it, so it is skipped.
     if (time !== undefined && time >= this.startedAt && this.eligible(message)) {
       await this.deliverMessage(threadId, message);
+    } else {
+      const reason = time === undefined ? 'missing timestamp' : time < this.startedAt ? 'before startup' : 'ineligible';
+      this.trace?.(`wechat skipped cursor=${event.cursor} reason=${reason}`);
     }
     // Ineligible or pre-startup source messages are intentional skips, but remembering
     // their IDs prevents a replay from reading or delivering them again.
@@ -1068,10 +1186,10 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     this.lastEventAt = new Date().toISOString();
   }
 
-  /** Only text, image, and voice messages from a known direction are deliverable. */
+  /** Only supported messages from a known direction are deliverable. */
   private eligible(message: NativeMessage): boolean {
-    const supported = (message.type === 1 && (message.body ?? '') !== '') ||
-      message.type === 3 || message.type === 34;
+    const supported = ((message.type === 1 || (message.type === 49 && message.quote !== undefined)) && (message.body ?? '') !== '') ||
+      message.type === 3 || message.type === 34 || message.type === 43;
     if (!supported) {
       return false;
     }
@@ -1122,6 +1240,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
   private async backoff(): Promise<void> {
     const exponent = Math.min(Math.max(0, this.failures - 1), WECHAT_MAX_BACKOFF_EXPONENT);
     const wait = Math.min(MAX_TIMER_MS, this.reconnect * 2 ** exponent);
+    this.trace?.(`wechat reconnect scheduled waitMs=${wait} failures=${this.failures}`);
     try {
       await delay(wait, undefined, { signal: this.streamAbort.signal });
     } catch (error) {
@@ -1152,6 +1271,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
       return false;
     }
     const text = messageText(message);
+    this.trace?.(`wechat dispatch message=${traceId('message:' + message.id)}`);
     this.handler({
       text,
       senderId: sender,
@@ -1162,17 +1282,24 @@ export class WechatMessagerAdapter implements MessagerAdapter {
       messages: [{
         id: `message:${message.id}`,
         text,
+        quote: message.quote,
+        quoteTarget: message.serverId ? { threadId, messageId: message.id, serverId: message.serverId } : undefined,
         senderId: sender,
         senderName,
         isSelf: self,
         timestamp: message.createdAt ?? undefined,
-        images: message.type === 3 ? [{
-          id: `image:${message.id}`,
+        images: message.type === 3 || message.quote?.imageId ? [{
+          id: message.quote?.imageId ?? `image:${message.id}`,
           load: (signal?: AbortSignal) => this.loadImage(message.id, account, username, signal)
         }] : undefined,
         audio: message.type === 34 ? {
           id: `voice:${message.id}`,
           load: (signal?: AbortSignal) => this.loadAudio(message.id, account, username, signal)
+        } : undefined,
+        video: message.type === 43 ? {
+          id: `video:${message.id}`,
+          source: account && username ? { type: 'wechat', accountId: account, username, messageId: message.id } : undefined,
+          load: (signal?: AbortSignal) => this.loadVideo(message.id, account, username, signal)
         } : undefined
       }],
       metadata: {
@@ -1280,7 +1407,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
       value === undefined || value === null || isString(value))) {
       throw new Error('Unexpected WeChat group member fields.');
     }
-    return trimmedName(member.roomDisplayName) ?? trimmedName(member.displayName);
+    return trimmedText(member.roomDisplayName) ?? trimmedText(member.displayName);
   }
 
   /** Reads a contact's friend remark and label, falling back to the raw WeChat nickname. */
@@ -1301,8 +1428,8 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     // The label is usually the friend remark, but upstream tests its fields for emptiness
     // without trimming, so a whitespace-only remark can mask a real nickname. Falling back
     // to the raw nickname keeps the WeChat-wide name available for those contacts.
-    return trimmedName(result.remark) ?? trimmedName(result.displayName) ??
-      trimmedName(result.nickname);
+    return trimmedText(result.remark) ?? trimmedText(result.displayName) ??
+      trimmedText(result.nickname);
   }
 
   /** Account-scoped route built from a captured account ID, never a mutable current one. */
@@ -1358,7 +1485,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
         return selection;
       }
       this.requireAccount(account, username);
-      const content = await this.mediaContent(origin.path, selection.asset.id, MAX_AUDIO_BYTES, signal);
+      const content = await this.mediaContent(origin.path, selection.asset.id, MAX_MEDIA_BYTES, signal);
       this.requireAccount(account, username);
       const mimeType = (content.contentType ?? selection.asset.contentType ?? '').toLowerCase();
       const format = audioExtension(mimeType);
@@ -1374,11 +1501,47 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     }
   }
 
+  /** Recreates a persisted video reference without bypassing account and login fencing. */
+  public restoreVideo(source: VideoSource): IncomingVideo | undefined {
+    if (source.type !== 'wechat') {
+      return undefined;
+    }
+    return {
+      id: `video:${source.messageId}`, source,
+      load: (signal) => this.loadVideo(source.messageId, source.accountId, source.username, signal)
+    };
+  }
+
+  /** Loads the playback copy, never an original source or a thumbnail. */
+  private async loadVideo(
+    messageId: string, account: string | undefined, username: string | undefined, signal?: AbortSignal
+  ): Promise<VideoLoadResult> {
+    this.requireAccount(account, username);
+    const origin = { account: account as string, path: this.pathFor(account as string) };
+    try {
+      const selection = await this.selectMedia(origin, messageId, 'video', signal);
+      if (selection.status !== 'ready') {
+        return selection;
+      }
+      this.requireAccount(account, username);
+      const content = await this.mediaContent(origin.path, selection.asset.id, MAX_MEDIA_BYTES, signal);
+      this.requireAccount(account, username);
+      return { status: 'ready', video: { data: content.bytes } };
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof MediaUnavailableError ||
+        (error instanceof WechatRequestError && isTerminalMediaStatus(error.status))) {
+        return { status: 'unavailable', reason: error.message };
+      }
+      throw error;
+    }
+  }
+
   /** Lists attachment copies, fetching the best cached one or starting one download. */
   private async selectMedia(
     origin: { account: string; path: string },
     messageId: string,
-    kind: 'image' | 'voice',
+    kind: 'image' | 'voice' | 'video',
     signal?: AbortSignal
   ): Promise<{ status: 'ready'; asset: MediaAssetInfo } | { status: 'pending' } | { status: 'unavailable' }> {
     let assets: MediaAssetInfo[];
@@ -1400,7 +1563,8 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     // Voice exposes `normal` (decoded WAV) and `encoded` (raw SILK) copies. Only the decoded
     // copy can feed STT here, so a raw copy is never selected even when it is already cached.
     const matching = assets.filter((asset) => asset.kind === kind &&
-      (kind !== 'voice' || (asset.actualVariant ?? asset.variant) !== 'encoded'));
+      (kind !== 'voice' || (asset.actualVariant ?? asset.variant) !== 'encoded') &&
+      (kind !== 'video' || (asset.actualVariant ?? asset.variant) === 'normal'));
     const available = matching.filter((asset) => asset.state === 'available')
       .sort((left, right) => variantRank(kind, left) - variantRank(kind, right));
     if (available.length > 0) {
@@ -1448,7 +1612,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     if (audio === undefined) {
       throw new Error('Voice reply requires synthesized audio.');
     }
-    if (!audio.data.byteLength || audio.data.byteLength > MAX_AUDIO_BYTES) {
+    if (!audio.data.byteLength || audio.data.byteLength > MAX_MEDIA_BYTES) {
       throw new Error('Voice reply audio is empty or exceeds the audio size limit.');
     }
     audioExtension(audio.mimeType);
@@ -1469,8 +1633,10 @@ export class WechatMessagerAdapter implements MessagerAdapter {
       const sourceId = await this.upload(accountPath, media, operationSignal);
       this.requireActiveAccount(message);
       operationSignal.throwIfAborted();
-      const result = await this.request(`${accountPath}/sends`,
-        { kind, threadId: destination, sourceId }, operationSignal, { 'Idempotency-Key': randomUUID() });
+      const result = await this.request(`${accountPath}/sends`, {
+        kind, threadId: destination, sourceId,
+        ...(kind === 'image' ? { imageQuality: 'original' } : {})
+      }, operationSignal, { 'Idempotency-Key': randomUUID() });
       const job = this.parseMediaJob(result, account, destination);
       return {
         id: job.id,
@@ -1494,10 +1660,15 @@ export class WechatMessagerAdapter implements MessagerAdapter {
 
   /** Sends text and waits for the daemon to accept it; uncertain sends are never repeated. */
   private async sendText(message: IncomingMessage, account: string, accountPath: string, destination: string,
-    text: string, signal?: AbortSignal): Promise<void> {
+    text: string, quoteMessageId?: string, signal?: AbortSignal): Promise<void> {
+    // Resolve the selected snapshot ID locally. Never forward model-supplied native IDs.
+    const target = quoteMessageId && destination === message.channel
+      ? (message.messages ?? [message]).find(source => source.id === quoteMessageId)?.quoteTarget : undefined;
+    const quote = target?.threadId === destination && quoteMessageId === `message:${target.messageId}`
+      ? { messageId: target.messageId, serverId: target.serverId } : undefined;
     await this.runSend(message, 'send', 'send', destination, async (operationSignal) => {
       const result = await this.request(`${accountPath}/sends`,
-        { threadId: destination, text }, operationSignal, { 'Idempotency-Key': randomUUID() });
+        { threadId: destination, text, quote }, operationSignal, { 'Idempotency-Key': randomUUID() });
       const intent = this.parseSendIntent(result, account, destination);
       return {
         id: intent.id,

@@ -9,7 +9,7 @@ const credentials = require('../src/models/credentials');
 const conversion = require('../src/models/audio-conversion');
 const { runTestStt } = require('../src/models/test-stt');
 const { runTestTts } = require('../src/models/test-tts');
-const { MAX_AUDIO_BYTES } = require('../src/limit');
+const { MAX_MEDIA_BYTES } = require('../src/limit');
 
 function wav() {
   const data = Buffer.alloc(64);
@@ -115,7 +115,7 @@ test('invalid STT files and conversion commands fail before reading keys or requ
   const unsupported = path.join(f.directory, 'input.txt');
   await fs.writeFile(empty, '');
   await fs.writeFile(oversized, '');
-  await fs.truncate(oversized, MAX_AUDIO_BYTES + 1);
+  await fs.truncate(oversized, MAX_MEDIA_BYTES + 1);
   await fs.writeFile(unsupported, 'data');
   for (const file of [empty, oversized, unsupported, path.join(f.directory, 'missing.wav')]) {
     await assert.rejects(runTestStt([...f.args('stt-alias'), '--file', file]));

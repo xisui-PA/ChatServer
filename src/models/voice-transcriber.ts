@@ -1,4 +1,5 @@
-import { MAX_MEDIA_ATTEMPTS } from '../limit';
+import { MAX_MEDIA_ATTEMPTS, MESSAGE_TEXT_TOKENS } from '../limit';
+import { boundedText } from './input-budget';
 import { ConversationMessage, IncomingAudio } from '../messagers/interface';
 import { MediaUnavailableError } from '../messagers/media';
 import { PendingMediaError } from './pending-media';
@@ -32,7 +33,7 @@ export class VoiceTranscriber {
       }
       const text = await this.transcribeVoice(message.audio, signal);
       if (text !== null) {
-        result.push({ ...message, text: `[Voice transcription]\n${text}`, audio: undefined });
+        result.push({ ...message, text: boundedText(`[Voice transcription]\n${text}`, MESSAGE_TEXT_TOKENS), audio: undefined });
       }
     }
     return result;

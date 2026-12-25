@@ -3,7 +3,7 @@ import { isRecord, isString } from '../type-guards';
 
 /** Native image attachments are kept separate from JSON tool output. */
 export class ToolImageResult {
-  public constructor(public readonly images: readonly CachedImage[]) {}
+  public constructor(public readonly images: readonly CachedImage[], public readonly data?: unknown) {}
 }
 
 /** A function declaration sent to a model through the Responses API. */
@@ -30,7 +30,14 @@ export type ApiToolSpec = string | ApiToolDefinition;
 /** An application-managed capability returning JSON data or native image attachments. */
 export interface Tool {
   readonly definition: ToolDefinition;
-  execute(args: unknown, signal?: AbortSignal): Promise<unknown>;
+  execute(args: unknown, signal?: AbortSignal, context?: ToolExecutionContext): Promise<unknown>;
+}
+
+export interface ToolExecutionContext {
+  /** Headroom for the complete result, including its text and native images. */
+  resultTokenBudget?: number;
+  /** Native image headroom remaining after the current model history and result text reserve. */
+  imageTokenBudget?: number;
 }
 
 /** Validates an argument object before a tool accesses any fields. */

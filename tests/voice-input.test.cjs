@@ -11,7 +11,7 @@ const { FilterOutcome } = require('../src/filters/interface');
 const { WechatMessagerAdapter } = require('../src/messagers/wechat');
 const { audioFile } = require('../src/messagers/audio');
 const { MediaUnavailableError } = require('../src/messagers/media');
-const { MAX_AUDIO_BYTES } = require('../src/limit');
+const { MAX_MEDIA_BYTES } = require('../src/limit');
 const { VoiceTranscriber } = require('../src/models/voice-transcriber');
 const { createTranscription } = require('../src/models/transcriptions-client');
 const { PendingMediaError } = require('../src/models/pending-media');
@@ -215,12 +215,12 @@ test('WeChat voice loading starts one transfer, rejects unconverted audio, and b
 
   t.mock.method(globalThis, 'fetch', async (url) => url.endsWith('/messages/m-4/media')
     ? new Response(JSON.stringify(available('m-4', 'voice', 'normal', 'audio/wav')))
-    : new Response('{}', { headers: { 'Content-Length': String(MAX_AUDIO_BYTES + 1) } }));
+    : new Response('{}', { headers: { 'Content-Length': String(MAX_MEDIA_BYTES + 1) } }));
   assert.match((await adapter.loadAudio('m-4', 'acct-1', 'bot')).reason, /size limit/);
 
   t.mock.method(globalThis, 'fetch', async (url) => url.endsWith('/messages/m-5/media')
     ? new Response(JSON.stringify(available('m-5', 'image', 'original', 'image/png')))
-    : new Response('{}', { headers: { 'Content-Length': String(MAX_AUDIO_BYTES + 1) } }));
+    : new Response('{}', { headers: { 'Content-Length': String(MAX_MEDIA_BYTES + 1) } }));
   await assert.rejects(adapter.loadImage('m-5', 'acct-1', 'bot'), /size limit/);
 });
 
@@ -433,6 +433,8 @@ test('startup includes the optional STT model in provider resolution', async (t)
   server.memory.close = async () => {};
   server.images.start = async () => {};
   server.images.close = async () => {};
+  server.videos.start = async () => {};
+  server.videos.close = async () => {};
   server.buildChats = () => [];
   const resolved = [];
   t.mock.method(ModelRegistry, 'load', async (_dir, references) => { resolved.push(...references); return {}; });

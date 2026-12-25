@@ -1,16 +1,19 @@
+import { ContextLimits, resolveContextLimits } from './context-limits';
 import {
-  DEFAULT_MEMORY_TOKEN_LIMIT,
   MAX_MESSAGES_PER_SNAPSHOT,
   MAX_PENDING_MEDIA_RETRIES,
   MAX_REPLY_DELAY_MS,
+  MIN_MEMORY_TOKEN_LIMIT,
   MEMORY_RETENTION_MS,
   MIN_REPLY_DELAY_MS,
   PENDING_MEDIA_RETRY_DELAY_MS
 } from './limit';
-import { randomInt, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
+import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ChatServerOptions } from './config';
 import { evaluateFilters, FilterAdapter, FilterOutcome } from './filters/interface';
+import { redactIgnoredMetadata, redactIgnoredQuote } from './filters/ignore-sender';
 import { createFilter } from './filters/registry';
 import { ConversationMessage, ImageFile, IncomingMessage, MessagerAdapter, OutgoingMessage } from './messagers/interface';
 import { createMessager } from './messagers/registry';
@@ -18,16 +21,21 @@ import { Replier } from './repliers/interface';
 import { ModelReplier } from './repliers/model';
 import { ModelRegistry } from './models/runtime';
 import { createTools } from './tools/registry';
-import { ConversationMemoryStore } from './conversations/memory-store';
+import { ConversationMemoryStore, MemoryCompactor } from './conversations/memory-store';
+import { summaryInstructions } from './conversations/memory-budget';
+import { modelMemory } from './conversations/memory-format';
 import { ConversationImageStore } from './conversations/image-store';
+import { ConversationVideoStore } from './conversations/video-store';
 import { limitReplyText } from './repliers/limits';
 import { ResponsesApiError } from './models/responses-client';
 import { PendingMediaError } from './models/pending-media';
 import { VoiceTranscriber } from './models/voice-transcriber';
+import { VideoTranscriber } from './models/video-transcriber';
 import { MessagerContextFile } from './messagers/context-file';
 import { VoiceSynthesizer } from './models/voice-synthesizer';
 import { ImageGenerationPolicy } from './models/image-generation';
 import { isString } from './type-guards';
+import { createVerboseLog, Trace, traceId, traceMessages } from './verbose-log';
 
 export * from './filters/interface';
 export * from './filters/ignore-file';
@@ -48,14 +56,17 @@ export * from './conversations/interface';
  */
 interface ResolvedChat {
   name: string;
+  trace?: Trace;
   mainAccount?: string;
   messager: MessagerAdapter;
   filters: readonly FilterAdapter[];
   replier: Replier;
   replierModel: string;
   memoryTokenLimit: number;
+  compactMemory?: MemoryCompactor;
   imageLookupEnabled?: boolean;
   stt?: VoiceTranscriber;
+  videoStt?: VideoTranscriber;
   tts?: VoiceSynthesizer;
   contextFile?: MessagerContextFile;
 }
@@ -110,12 +121,15 @@ function wechatIdentity(message: IncomingMessage): WechatIdentity | undefined {
 
 /** Owns chat pipelines, message handling, and adapter startup/shutdown. */
 export class ChatServer {
+  private log?: ReturnType<typeof createVerboseLog>;
   private processing?: Promise<void>;
   private ingestion: Promise<void> = Promise.resolve();
   private readonly conversations = new Map<string, ConversationState>();
   private readonly pending = new Map<string, ConversationState>();
+  private readonly limits: ContextLimits;
   private readonly memory: ConversationMemoryStore;
   private readonly images: ConversationImageStore;
+  private readonly videos: ConversationVideoStore;
   private replySlotReady = false;
   private readonly shutdown = new AbortController();
   private readonly started: ResolvedChat[] = [];
@@ -134,10 +148,19 @@ export class ChatServer {
   /** Binds pipeline configuration to the directory selected at invocation. */
   public constructor(
     private readonly options: ChatServerOptions,
-    private readonly configDir: string
+    private readonly configDir: string,
+    private readonly verbose = false
   ) {
-    this.memory = new ConversationMemoryStore(configDir);
-    this.images = new ConversationImageStore(configDir);
+    this.limits = resolveContextLimits(options.tokenUsageMode, options.contextLimits);
+    for (const { messager } of options.chats) {
+      const limit = messager.memoryTokenLimit;
+      if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < MIN_MEMORY_TOKEN_LIMIT || limit > this.limits.maxMemoryTokenLimit)) {
+        throw new Error(`messager.memoryTokenLimit must be between ${MIN_MEMORY_TOKEN_LIMIT} and ${this.limits.maxMemoryTokenLimit} for the configured input cap.`);
+      }
+    }
+    this.memory = new ConversationMemoryStore(configDir, this.limits);
+    this.images = new ConversationImageStore(configDir, this.limits);
+    this.videos = new ConversationVideoStore(configDir, this.limits);
   }
 
   /** Starts the configured adapters once, cleaning up if startup fails. */
@@ -162,35 +185,57 @@ export class ChatServer {
 
   /** Creates the messager and filter adapters for each configured chat. */
   private buildChats(models: ModelRegistry): ResolvedChat[] {
+    const quotaScopes: (() => string)[] = [];
     return this.options.chats.map((definition, index) => {
       const name = `chat-${index + 1}`;
-      const memoryTokenLimit = definition.messager.memoryTokenLimit ?? DEFAULT_MEMORY_TOKEN_LIMIT;
-      const localTools = createTools(definition.messager.localTools);
-      const imageGeneration = new ImageGenerationPolicy(definition.messager, definition.messager.apiTools);
+      const log = this.log;
+      const trace: Trace | undefined = log && ((line) => log.write(`[${name}] ${line}`));
+      const replier = typeof definition.messager.replier === 'string' ? { model: definition.messager.replier } : definition.messager.replier;
+      const memoryTokenLimit = definition.messager.memoryTokenLimit ?? this.limits.memoryTokenLimit;
+      const model = models.get(replier.model);
+      const localTools = createTools(definition.messager.localTools, this.limits);
+      const options = definition.messager.options ?? {};
+      const messager = createMessager(definition.messager.name, options, {
+        chatName: name, configDir: this.configDir, mainAccount: definition.messager.mainAccount, trace
+      });
+      const chatIds = Array.isArray(options.chatIds) ? [...new Set(options.chatIds)].sort() : undefined;
+      const scope = () => JSON.stringify([definition.messager.name,
+        messager.getAccountScope?.() ?? [options.baseUrl, options.accountId], chatIds]);
+      quotaScopes.push(scope);
+      const imageGeneration = new ImageGenerationPolicy(definition.messager, definition.messager.apiTools, this.limits.mode, () => {
+        // Only identical routes need an ordinal. Other pipelines can move without inheriting usage.
+        const identity = scope();
+        const ordinal = quotaScopes.slice(0, index).filter(previous => previous() === identity).length;
+        const key = createHash('sha256').update(JSON.stringify([identity, ordinal])).digest('hex');
+        return path.join(this.configDir, 'image-generation', `${key}.usage.json`);
+      });
+      const speech = definition.stt === undefined ? undefined : {
+        ...definition.stt, transcriber: models.getTranscriber(definition.stt.model)
+      };
       return {
-        name,
+        name, trace,
         mainAccount: definition.messager.mainAccount,
         replier: new ModelReplier(
-          models.get(definition.messager.replier), localTools, definition.messager.persona,
-          memoryTokenLimit, definition.tts !== undefined, definition.messager.apiTools, imageGeneration
+          model, localTools, definition.messager.persona,
+          memoryTokenLimit, definition.tts !== undefined, definition.messager.apiTools, imageGeneration, replier.maxVideoFramesPerMinute, this.limits
         ),
-        replierModel: definition.messager.replier,
+        replierModel: replier.model,
+        compactMemory: this.limits.mode === 'low' ? undefined : (older, budget) => model.generate(
+          JSON.stringify(modelMemory(older)), summaryInstructions(budget), this.shutdown.signal, { localTools: [], apiTools: [] }
+        ),
         memoryTokenLimit,
-        imageLookupEnabled: localTools.some((tool) => tool.definition.name === 'read_image'),
+        imageLookupEnabled: localTools.some((tool) => ['read_image', 'read_video'].includes(tool.definition.name)),
         contextFile: new MessagerContextFile(this.configDir, definition.messager.name),
         tts: definition.tts === undefined ? undefined : new VoiceSynthesizer(
           models.getSynthesizer(definition.tts.model), definition.tts.options
         ),
-        stt: definition.stt === undefined ? undefined : new VoiceTranscriber(
-          models.getTranscriber(definition.stt.model),
-          definition.stt.model,
-          definition.stt.audioConversionCmd
+        stt: speech === undefined ? undefined : new VoiceTranscriber(
+          speech.transcriber, speech.model, speech.audioConversionCmd
         ),
-        messager: createMessager(definition.messager.name, definition.messager.options ?? {}, {
-          chatName: name,
-          configDir: this.configDir,
-          mainAccount: definition.messager.mainAccount
-        }),
+        videoStt: speech === undefined ? undefined : new VideoTranscriber(
+          speech.transcriber, speech.model, speech.audioConversionCmd
+        ),
+        messager,
         filters: definition.filters.map((spec) =>
           createFilter(spec.type, spec.options ?? {}, {
             chatName: name,
@@ -199,6 +244,7 @@ export class ChatServer {
             model: spec.model === undefined ? undefined : models.get(spec.model),
             modelReference: spec.model,
             imageGenerationEnabled: imageGeneration.enabled,
+            maxVideoFramesPerMinute: spec.maxVideoFramesPerMinute,
             signal: this.shutdown.signal
           })
         )
@@ -209,15 +255,20 @@ export class ChatServer {
   private async startChats(): Promise<void> {
     try {
       this.startedAt = Date.now();
+      if (this.verbose) {
+        this.log = createVerboseLog(this.configDir);
+        this.log.write(`starting pipelines=${this.options.chats.length} replyDelayMs=${MIN_REPLY_DELAY_MS}..${MAX_REPLY_DELAY_MS}`);
+      }
       await this.memory.start();
       await this.images.start();
+      await this.videos.start();
       const references = this.options.chats.flatMap((chat) => [
-        chat.messager.replier,
+        typeof chat.messager.replier === 'string' ? chat.messager.replier : chat.messager.replier.model,
         ...(chat.stt === undefined ? [] : [chat.stt.model]),
         ...(chat.tts === undefined ? [] : [chat.tts.model]),
         ...chat.filters.flatMap((filter) => filter.model === undefined ? [] : [filter.model])
       ]);
-      const models = await ModelRegistry.load(this.configDir, references);
+      const models = await ModelRegistry.load(this.configDir, references, this.limits);
       if (this.closed) {
         return;
       }
@@ -230,11 +281,13 @@ export class ChatServer {
         await chat.messager.start((message) => {
           // Keep asynchronous source selection in transport order, before the snapshot message cap.
           this.ingestion = this.ingestion.then(() => this.receiveMessage(chat, message)).catch((error: unknown) => {
+            chat.trace?.('ingestion failed, see console');
             console.error(`[chat:${chat.name}] failed to receive message:`, error);
           });
         });
       }
     } catch (error) {
+      this.log?.write('startup failed, see console');
       this.closed = true;
       this.shutdown.abort();
       await this.ingestion;
@@ -261,9 +314,11 @@ export class ChatServer {
     this.pending.clear();
     this.conversations.clear();
     const stopping = this.started.splice(0);
-    const results = await Promise.allSettled([this.memory.close(), this.images.close(), ...stopping.map(async (chat) => {
+    const results = await Promise.allSettled([this.memory.close(), this.images.close(), this.videos.close(), ...stopping.map(async (chat) => {
       await chat.messager.stop?.();
     })]);
+    this.log?.write('stopped');
+    await this.log?.close();
     const failure = results.find((result) => result.status === 'rejected');
     if (failure?.status === 'rejected') {
       throw failure.reason;
@@ -276,17 +331,20 @@ export class ChatServer {
       return;
     }
     const sources = message.messages?.length ? message.messages : [message];
+    chat.trace?.(`received thread=${traceId(message.channel ?? message.senderId)} ${traceMessages(sources)}`);
     let selected = sources.filter((source) => source.text.trim() !== '/status');
     try {
       selected = await this.selectMessages(chat, selected, message.channel ?? message.senderId);
     } catch {
       // Let the normal worker fail closed, report the error, and decide about retries.
+      chat.trace?.('initial sender selection failed, retrying in worker');
       this.enqueueMessage(chat, message);
       return;
     }
     if (chat.stt === undefined) {
       const count = selected.filter((source) => source.audio !== undefined).length;
       if (count > 0) {
+        chat.trace?.(`skipped voice count=${count} reason=no STT model`);
         console.log(`[chat:${chat.name}] skipped ${count} voice message(s) in ${message.channel ?? message.senderId}: no STT model configured`);
         selected = selected.filter((source) => source.audio === undefined);
       }
@@ -302,17 +360,19 @@ export class ChatServer {
   private async selectMessages(
     chat: ResolvedChat,
     messages: readonly ConversationMessage[],
-    conversationId: string
+    conversationId: string,
+    ignoredSenderIds?: Set<string>
   ): Promise<ConversationMessage[]> {
     let selected = [...messages];
     for (const filter of chat.filters) {
       if (filter.selectMessages === undefined) {
         continue;
       }
-      const next = [...await filter.selectMessages(selected)];
+      const next = [...await filter.selectMessages(selected, ignoredSenderIds)];
       const retained = new Set(next);
       const excluded = selected.filter((source) => !retained.has(source));
       if (excluded.length > 0) {
+        chat.trace?.(`excluded by sender selection messages=${excluded.map(source => traceId(source.id))}`);
         const senders = [...new Set(excluded.map((source) => source.senderId))].join(', ');
         console.log(`[chat:${chat.name}] dropped ${excluded.length} message(s) in ${conversationId} from ${senders} by filter "${filter.name}"`);
       }
@@ -332,6 +392,7 @@ export class ChatServer {
     // Reserved commands cannot be interpreted by the LLM or disclose status in groups.
     const regularMessages = sources.filter((source) => source.text.trim() !== '/status');
     if (statusRequest === undefined && regularMessages.length === 0) {
+      chat.trace?.('ignored reserved command');
       return;
     }
     const identity = wechatIdentity(message);
@@ -370,11 +431,14 @@ export class ChatServer {
         message: {
           id: source.id ?? `message:${randomUUID()}`,
           text: source.text,
+          quote: source.quote,
+          quoteTarget: source.quoteTarget,
           senderId: source.senderId,
           senderName: source.senderName,
           isSelf: source.isSelf === true,
           images: source.images,
           audio: source.audio,
+          video: source.video,
           timestamp: source.timestamp && Number.isFinite(Date.parse(source.timestamp))
             ? new Date(Math.min(Date.now(), Date.parse(source.timestamp))).toISOString()
             : new Date().toISOString()
@@ -389,6 +453,8 @@ export class ChatServer {
       }
     }
     conversation.messages = conversation.messages.slice(-MAX_MESSAGES_PER_SNAPSHOT);
+    chat.trace?.(`buffered thread=${traceId(thread)} count=${conversation.messages.length} revision=${conversation.revision} ` +
+      `pending=${conversation.hasPendingMessages} processing=${conversation.processing} status=${conversation.statusRequest !== undefined}`);
     if (!conversation.processing && (conversation.hasPendingMessages || conversation.statusRequest !== undefined)) {
       // Updating an existing Map entry preserves its FIFO position.
       this.pending.set(key, conversation);
@@ -419,7 +485,9 @@ export class ChatServer {
   private async processConversations(): Promise<void> {
     while (!this.closed && this.pending.size > 0) {
       if (!this.replySlotReady) {
-        await delay(randomInt(MIN_REPLY_DELAY_MS, MAX_REPLY_DELAY_MS + 1), undefined, { signal: this.shutdown.signal });
+        const wait = randomInt(MIN_REPLY_DELAY_MS, MAX_REPLY_DELAY_MS + 1);
+        this.log?.write(`waiting for reply slot waitMs=${wait} queued=${this.pending.size}`);
+        await delay(wait, undefined, { signal: this.shutdown.signal });
         this.replySlotReady = true;
       }
       if (this.closed) {
@@ -433,54 +501,68 @@ export class ChatServer {
       this.pending.delete(key);
       conversation.processing = true;
       const revision = conversation.revision;
+      const { trace } = conversation.chat;
+      trace?.(`turn started thread=${traceId(conversation.latest.channel ?? conversation.latest.senderId)} revision=${revision} queuedBehind=${this.pending.size}`);
       try {
         if (conversation.statusRequest !== undefined) {
           const request = conversation.statusRequest;
           conversation.statusRequest = undefined;
+          trace?.('handling status request');
           await this.handleStatus(conversation.chat, request);
         } else {
           conversation.hasPendingMessages = false;
           const selfRevision = conversation.selfRevision;
           let messages = conversation.messages.map((entry) => entry.message);
+          const ignoredSenderIds = new Set<string>();
           // Exclusions apply before all decision filters, regardless of their order.
           try {
             messages = await this.selectMessages(conversation.chat, messages,
-              conversation.latest.channel ?? conversation.latest.senderId);
+              conversation.latest.channel ?? conversation.latest.senderId, ignoredSenderIds);
           } catch (error) {
             this.filterFailures += 1;
             throw error;
           }
           const retained = new Set(messages);
           conversation.messages = conversation.messages.filter((entry) => entry.revision > revision || retained.has(entry.message));
+          if (ignoredSenderIds.size) {
+            messages = messages.map(message => redactIgnoredQuote(message, ignoredSenderIds));
+          }
           if (conversation.chat.stt !== undefined) {
+            trace?.('checking voice input');
             messages = await conversation.chat.stt.transcribe(messages, this.shutdown.signal);
           } else {
             messages = messages.filter((source) => source.audio === undefined);
           }
           const latestIncoming = [...messages].reverse().find((source) => !source.isSelf);
           if (latestIncoming === undefined) {
+            trace?.('no incoming messages after selection');
             continue;
           }
           const snapshot: IncomingMessage = {
             ...conversation.latest,
             ...latestIncoming,
+            metadata: redactIgnoredMetadata(conversation.latest.metadata, ignoredSenderIds, conversation.latest.senderId),
             text: messages.map((message) =>
               `${message.timestamp ?? ''} ${message.senderId}: ${message.text}`.trim()).join('\n'),
             messages
           };
-          if (await this.handleMessage(conversation, snapshot, selfRevision)) {
+          if (await this.handleMessage(conversation, snapshot, selfRevision, ignoredSenderIds)) {
             // Preserve arrivals during generation/delivery for the next turn.
             conversation.messages = conversation.messages.filter((entry) => entry.revision > revision);
           }
           conversation.retryAttempts = 0;
         }
       } catch (error) {
+        if (error instanceof SupersededTurnError) {
+          trace?.('turn superseded by self message');
+        }
         if (!this.closed && !(error instanceof SupersededTurnError)) {
           this.processingFailures += 1;
           this.lastProcessingError = error instanceof PendingMediaError ? 'media pending' :
             error instanceof ResponsesApiError ? `model request failed${error.status === undefined ? '' : ` (HTTP ${error.status})`}` :
               'processing/filter error (see server log)';
           this.lastProcessingErrorAt = new Date().toISOString();
+          trace?.(`turn failed reason=${this.lastProcessingError}`);
           console.error(`[chat:${conversation.chat.name}] failed to process conversation:`, error);
           if (error instanceof PendingMediaError && !conversation.hasPendingMessages) {
             this.scheduleRetry(key, conversation);
@@ -499,6 +581,7 @@ export class ChatServer {
           // New arrivals and bounded pre-delivery retries return at the FIFO tail.
           this.pending.set(key, conversation);
         }
+        trace?.(`turn finished retained=${conversation.messages.length} requeued=${this.pending.has(key)} retry=${conversation.retryTimer !== undefined}`);
       }
     }
     this.replySlotReady = false;
@@ -511,6 +594,7 @@ export class ChatServer {
     }
     conversation.retryAttempts += 1;
     const wait = PENDING_MEDIA_RETRY_DELAY_MS * 2 ** (conversation.retryAttempts - 1);
+    conversation.chat.trace?.(`media retry scheduled attempt=${conversation.retryAttempts} waitMs=${wait}`);
     conversation.retryTimer = setTimeout(() => {
       conversation.retryTimer = undefined;
       if (!this.closed && this.conversations.get(key) === conversation) {
@@ -524,12 +608,20 @@ export class ChatServer {
   }
 
   /** Returns true when a snapshot is consumed by successful delivery or replier silence. */
-  private async handleMessage(conversation: ConversationState, message: IncomingMessage, selfRevision: number): Promise<boolean> {
+  private async handleMessage(conversation: ConversationState, message: IncomingMessage, selfRevision: number,
+    ignoredSenderIds: ReadonlySet<string> = new Set()): Promise<boolean> {
     const { chat, memoryKey } = conversation;
     if (this.closed) {
       return false;
     }
     console.log(`[chat:${chat.name}] processing ${message.messages?.length ?? 1} message(s) in ${message.channel ?? message.senderId}`);
+    chat.trace?.(`processing ${traceMessages(message.messages ?? [message])}`);
+    // Loading, updating notes and recording delivery share a single compaction attempt per turn.
+    const { compactMemory } = chat;
+    let compact: MemoryCompactor | undefined = compactMemory && ((older, budget) => {
+      compact = undefined;
+      return compactMemory(older, budget);
+    });
     const generatedImages = new Map<ImageFile, string | undefined>();
     const cacheGeneratedImages = async (images: readonly ImageFile[]): Promise<void> => {
       const uncached = images.filter((image) => !generatedImages.has(image));
@@ -545,13 +637,28 @@ export class ChatServer {
         console.warn(`[chat:${chat.name}] unable to cache generated images:`, error);
       }
     };
+    const canRead = ignoredSenderIds.size ? (senderId: string) => !ignoredSenderIds.has(senderId) : undefined;
     message = {
-      ...message, additionalContext: await chat.contextFile?.load(),
-      imageAccess: chat.imageLookupEnabled ? this.images.forConversation(memoryKey) : undefined,
+      ...message, contextLimits: this.limits, additionalContext: await chat.contextFile?.load(),
+      imageAccess: chat.imageLookupEnabled ? this.images.forConversation(memoryKey, canRead) : undefined,
+      videoAccess: chat.imageLookupEnabled ? this.videos.forConversation(memoryKey,
+        (source) => chat.messager.restoreVideo?.(source), canRead) : undefined,
+      videoTranscription: chat.videoStt,
       onGeneratedImages: cacheGeneratedImages
     };
+    if (message.videoAccess) {
+      for (const source of message.messages ?? [message]) {
+        if (source.video) {
+          try {
+            await message.videoAccess.remember(source);
+          } catch (error) {
+            console.warn('[videos] unable to retain video source:', error);
+          }
+        }
+      }
+    }
     try {
-      message = { ...message, memory: await this.memory.load(memoryKey, chat.memoryTokenLimit) };
+      message = { ...message, memory: await this.memory.load(memoryKey, chat.memoryTokenLimit, compact) };
     } catch (error) {
       console.error(`[chat:${chat.name}] failed to load conversation memory:`, error);
       message = { ...message, memory: { notes: [], replies: [] } };
@@ -562,7 +669,7 @@ export class ChatServer {
 
     let outcome = FilterOutcome.Optional;
     if (chat.filters.length > 0) {
-      const evaluation = await evaluateFilters(chat.filters, message);
+      const evaluation = await evaluateFilters(chat.filters, message, chat.trace);
       if ('error' in evaluation) {
         if (!(evaluation.error instanceof PendingMediaError)) {
           this.filterFailures += 1;
@@ -570,8 +677,9 @@ export class ChatServer {
         throw evaluation.error;
       }
       if (evaluation.outcome === FilterOutcome.Denied) {
+        chat.trace?.('filter denied reply, retaining context for the next turn');
         const reason = evaluation.decidedBy ? ` by filter "${evaluation.decidedBy}"` : '';
-        console.log(`[chat:${chat.name}] dropped ${message.messages?.length ?? 1} message(s) in ${message.channel ?? message.senderId}${reason}`);
+        console.log(`[chat:${chat.name}] reply denied${reason} in ${message.channel ?? message.senderId}, keeping ${message.messages?.length ?? 1} message(s) for context`);
         return false;
       }
       outcome = evaluation.outcome;
@@ -583,7 +691,9 @@ export class ChatServer {
     if (conversation.selfRevision !== selfRevision) {
       throw new SupersededTurnError();
     }
+    chat.trace?.(`replier started filterOutcome=${outcome}`);
     const result = await chat.replier.replyTo(message, outcome, this.shutdown.signal);
+    chat.trace?.(`replier decision=${result.reply ? 'reply' : 'silent'}`);
     // Custom repliers may return image bytes without invoking the immediate artifact sink.
     await cacheGeneratedImages(result.reply?.images ?? []);
     const generatedImageIds = (result.reply?.images ?? []).map((image) => generatedImages.get(image))
@@ -606,7 +716,16 @@ export class ChatServer {
       } catch (error) {
         console.warn('[images] unable to load image sources for memory:', error);
       }
-      await this.memory.update(memoryKey, result.memoryUpdates, sources, chat.memoryTokenLimit);
+      try {
+        for (const video of await message.videoAccess?.list() ?? []) {
+          if (!sources.some((source) => source.id === video.messageId)) {
+            sources.push({ id: video.messageId, text: '', senderId: video.senderId, timestamp: video.timestamp });
+          }
+        }
+      } catch (error) {
+        console.warn('[videos] unable to load video sources for memory:', error);
+      }
+      await this.memory.update(memoryKey, result.memoryUpdates, sources, chat.memoryTokenLimit, compact);
     } catch (error) {
       console.error(`[chat:${chat.name}] failed to save conversation notes:`, error);
     }
@@ -647,7 +766,7 @@ export class ChatServer {
     if (delivered) {
       // A persistence failure must not turn confirmed delivery into a retry.
       try {
-        await this.memory.recordReply(memoryKey, reply, chat.memoryTokenLimit);
+        await this.memory.recordReply(memoryKey, reply, chat.memoryTokenLimit, compact);
       } catch (error) {
         console.error(`[chat:${chat.name}] failed to record delivered reply:`, error);
       }
@@ -676,7 +795,7 @@ export class ChatServer {
       `Deliveries: ${this.deliveries}; failures ${this.deliveryFailures}; last ${age(this.lastDeliveryAt)}`,
       `Adapter: ${chat.messager.name}${health === undefined ? '' : health.active ? ' active' : ' stopped'}; stream failures ${health?.consecutiveFailures ?? 0}`,
       `Last event: ${age(health?.lastEventAt)}; stream activity: ${age(health?.lastStreamActivityAt)}; last error: ${health?.lastError ?? 'none'} (${age(health?.lastErrorAt)})`,
-      `Delay: ${MIN_REPLY_DELAY_MS / 60_000}–${MAX_REPLY_DELAY_MS / 60_000}m; memory: ${MEMORY_RETENTION_MS / (24 * 60 * 60 * 1000)} days/${chat.memoryTokenLimit} tokens`
+      `Delay: ${MIN_REPLY_DELAY_MS / 60_000}–${MAX_REPLY_DELAY_MS / 60_000}m; memory: ${this.limits.mode === 'low' ? `${MEMORY_RETENTION_MS / 86_400_000} days` : 'no expiry'}/${chat.memoryTokenLimit} tokens`
     ].join('\n');
     await this.deliverReply(chat, message, { text: limitReplyText(text), direct: true });
   }
@@ -689,12 +808,15 @@ export class ChatServer {
     // Only delivery attempts consume the slot; declined snapshots share it.
     this.replySlotReady = false;
     try {
+      chat.trace?.('delivery started');
       await chat.messager.reply(message, reply, this.shutdown.signal);
+      chat.trace?.('delivery confirmed');
       this.deliveries += 1;
       this.lastDeliveryAt = new Date().toISOString();
       return true;
     } catch (error) {
       this.deliveryFailures += 1;
+      chat.trace?.('delivery failed, see console');
       console.error(
         `[chat:${chat.name}] failed to send reply via "${chat.messager.name}": ` +
           `${(error as Error).message}`

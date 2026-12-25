@@ -1,3 +1,4 @@
+import type { TokenUsageMode } from '../context-limits';
 import {
   MAX_MEMORY_FORGET_IDS,
   MAX_MEMORY_ID_CHARS,
@@ -15,7 +16,7 @@ export interface MemoryNote {
   text: string;
   /** Earliest original source time; summarization never refreshes it. */
   sourceTimestamp: string;
-  expiresAt: string;
+  expiresAt?: string;
 }
 
 export interface SentReply {
@@ -24,7 +25,7 @@ export interface SentReply {
   /** Generated cache IDs remain available even when older labels leave the prompt budget. */
   imageIds?: readonly string[];
   sentAt: string;
-  expiresAt: string;
+  expiresAt?: string;
   channel?: string;
   direct?: boolean;
 }
@@ -35,25 +36,27 @@ export interface ConversationMemory {
   replies: readonly SentReply[];
 }
 
-/** Proposed notes cite snapshot messages or existing memory entries. */
+/** Normalized updates always include an array of note IDs to remove, even when omitted by the model. */
 export interface MemoryUpdates {
   notes: readonly { kind: MemoryNoteKind; text: string; sourceIds: readonly string[] }[];
   forget: readonly string[];
 }
 
 /** Validates model output before any memory changes can reach the filesystem. */
-export function parseMemoryUpdates(value: unknown): MemoryUpdates {
-  if (!isRecord(value) ||
-    !('notes' in value) || !Array.isArray(value.notes) || value.notes.length > MAX_MEMORY_NOTES_PER_UPDATE ||
-    !('forget' in value) || !Array.isArray(value.forget) || value.forget.length > MAX_MEMORY_FORGET_IDS ||
-    !value.forget.every((id: unknown) => isString(id) && id.length <= MAX_MEMORY_ID_CHARS)) {
-    throw new Error('Reply model memoryUpdates must contain notes and forget arrays.');
+export function parseMemoryUpdates(value: unknown, maxNoteChars = MAX_MEMORY_NOTE_CHARS, mode: TokenUsageMode = 'low'): MemoryUpdates {
+  if (!isRecord(value) || !Array.isArray(value.notes) || value.notes.length > MAX_MEMORY_NOTES_PER_UPDATE) {
+    throw new Error(`Reply model memoryUpdates.notes must be an array of up to ${MAX_MEMORY_NOTES_PER_UPDATE} notes.`);
+  }
+  const forget = mode !== 'low' && !('forget' in value) ? [] : value.forget;
+  if (!Array.isArray(forget) || forget.length > MAX_MEMORY_FORGET_IDS ||
+    !forget.every((id: unknown) => isString(id) && id.length <= MAX_MEMORY_ID_CHARS)) {
+    throw new Error(`Reply model memoryUpdates.forget must be an array of up to ${MAX_MEMORY_FORGET_IDS} note IDs.`);
   }
   const notes = value.notes.map((note: unknown) => {
     if (!isRecord(note) ||
       !('kind' in note) || !isString(note.kind) ||
       !['summary', 'fact', 'question', 'inference'].includes(note.kind) ||
-      !('text' in note) || !isString(note.text) || !note.text.trim() || note.text.length > MAX_MEMORY_NOTE_CHARS ||
+      !('text' in note) || !isString(note.text) || !note.text.trim() || note.text.length > maxNoteChars ||
       !('sourceIds' in note) || !Array.isArray(note.sourceIds) ||
       note.sourceIds.length === 0 || note.sourceIds.length > MAX_MEMORY_SOURCE_IDS ||
       !note.sourceIds.every((id: unknown) => isString(id) && id.length > 0 && id.length <= MAX_MEMORY_ID_CHARS)) {
@@ -65,5 +68,5 @@ export function parseMemoryUpdates(value: unknown): MemoryUpdates {
       sourceIds: note.sourceIds as string[]
     };
   });
-  return { notes, forget: value.forget as string[] };
+  return { notes, forget };
 }
