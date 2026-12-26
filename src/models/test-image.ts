@@ -4,8 +4,10 @@ import { DEFAULT_MODEL_TIMEOUT_MS } from '../limit';
 import { ImageFile } from '../messagers/interface';
 import { CliError, hasFlag, optionalValue } from './cli-support';
 import { checkOutput, loadTestModel, parseCommandOptions } from './command-support';
+import { parseImageSize } from './image-generation';
 import { createImage } from './images-client';
 
+const DEFAULT_DIMENSION = 2048;
 const DEFAULT_PROMPT = 'A red ceramic teapot on a wooden table, against a plain white background.';
 const DEFAULT_EDIT = 'Change the teapot to cobalt blue. Keep the shape, lighting, and background unchanged.';
 
@@ -19,6 +21,8 @@ No chat message is sent. These requests do not use a messager quota.
 Options:
   --provider <name>    Provider name from models.json (required)
   --name <name>        Model CLI alias from models.json (required)
+  --width <pixels>     Requested image width (default: ${DEFAULT_DIMENSION})
+  --length <pixels>    Requested image height (default: ${DEFAULT_DIMENSION})
   --prompt <text>      Generation prompt (default: "${DEFAULT_PROMPT}")
 ${edit ? `  --edit-prompt <text> Edit instructions (default: "${DEFAULT_EDIT}")\n` : ''}  --output <path>      PNG or JPEG file (default: image-${edit ? 'edit' : 'gen'}-test.png)
   --force              Overwrite existing output files
@@ -31,6 +35,7 @@ ${edit ? `  --edit-prompt <text> Edit instructions (default: "${DEFAULT_EDIT}")\
 async function testImage(argv: string[], edit: boolean): Promise<void> {
   const cli = parseCommandOptions(argv, {
     valueFlags: { '--provider': 'provider', '--name': 'name', '--prompt': 'prompt', '--output': 'output',
+      '--width': 'width', '--length': 'length',
       '--timeout': 'timeout', ...(edit ? { '--edit-prompt': 'editPrompt' } : {}) },
     booleanFlags: { '--force': 'force' }
   });
@@ -42,6 +47,14 @@ async function testImage(argv: string[], edit: boolean): Promise<void> {
   const editPrompt = optionalValue(cli, 'editPrompt') ?? DEFAULT_EDIT;
   if (cli.positionals.length || !prompt.trim() || !editPrompt.trim()) {
     throw new CliError('Supply nonempty prompts using the named prompt options.');
+  }
+  const width = optionalValue(cli, 'width') ?? DEFAULT_DIMENSION;
+  const height = optionalValue(cli, 'length') ?? DEFAULT_DIMENSION;
+  const size = `${width}x${height}`;
+  try {
+    parseImageSize(size);
+  } catch {
+    throw new CliError('--width and --length must each be an integer from 1 to 16384 pixels.');
   }
   const output = path.resolve(optionalValue(cli, 'output') ?? (edit ? 'image-edit-test.png' : 'image-gen-test.png'));
   const ext = path.extname(output);
@@ -59,7 +72,7 @@ async function testImage(argv: string[], edit: boolean): Promise<void> {
   const request = async (file: string, prompt: string, references: ImageFile[]): Promise<ImageFile> => {
     console.error(`Testing image ${references.length ? 'editing' : 'generation'} with ${model.name} (${model.id}) via ${provider.provider}...`);
     const image = await createImage({ baseUrl: provider.baseUrl, model: model.id, apiKey, timeoutMs,
-      prompt, references, format, sizeLimit: '16384x16384' });
+      prompt, references, format, size, sizeLimit: size });
     if (image.mimeType !== `image/${format}`) {
       throw new CliError(`Provider returned ${image.mimeType} for a requested ${format} file.`);
     }

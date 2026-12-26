@@ -329,20 +329,43 @@ test('image CLI uses the configured alias, generates first, and edits the saved 
   await runTestImageGen(flags);
   assert.deepEqual(await fs.readFile(output), bytes);
   assert.equal(requests.length, 1);
+  assert.equal(JSON.parse(requests[0].options.body).size, '2048x2048');
   await assert.rejects(runTestImageEdit(flags), /already exists/);
   await fs.rename(output, source);
   await assert.rejects(runTestImageEdit(flags), /already exists/);
   assert.equal(requests.length, 1);
-  await runTestImageEdit([...flags, '--force', '--edit-prompt', 'color it blue']);
+  await runTestImageEdit([...flags, '--force', '--edit-prompt', 'color it blue', '--width', '1536', '--length', '1024']);
   assert.deepEqual(requests.map(r => r.url), ['generations', 'generations', 'edits'].map(s => 'http://art.fixture/v1/images/' + s));
   assert.ok(requests.every(r => r.options.headers.Authorization === 'Bearer art-key'));
   assert.equal(JSON.parse(requests[1].options.body).prompt, 'a bird');
+  assert.equal(JSON.parse(requests[1].options.body).size, '1536x1024');
   const form = requests[2].options.body;
+  assert.equal(form.get('size'), '1536x1024');
   assert.equal(form.get('model'), 'image-id');
   assert.equal(form.get('prompt'), 'color it blue');
   assert.equal(form.get('image').type, 'image/png');
   assert.deepEqual(Buffer.from(await form.get('image').arrayBuffer()), await fs.readFile(source));
   assert.deepEqual(await fs.readFile(output), bytes);
+});
+
+test('image CLI defaults dimensions independently and checks sizes before editing', async t => {
+  const { dir, args } = await fixture(t);
+  const sizes = [];
+  t.mock.method(globalThis, 'fetch', async (_, options) => {
+    sizes.push(JSON.parse(options.body).size);
+    const oversized = sizes.length === 1 ? pngFixture(2049, 1) : pngFixture(1025, 1025);
+    return Response.json({ data: [{ b64_json: oversized.toString('base64') }] });
+  });
+  const flags = [...args, '--output', path.join(dir, 'test.png')];
+  for (const invalid of [['--width', '0'], ['--length', '1.5'], ['--width', '16385'], ['--length', 'auto']]) {
+    await assert.rejects(runTestImageEdit([...flags, ...invalid]), /--width and --length/);
+  }
+  assert.deepEqual(sizes, []);
+  await assert.rejects(runTestImageEdit(flags), /imageWidthLimit/);
+  await assert.rejects(runTestImageGen([...flags, '--width', '1024']), /imageWidthLimit/);
+  await assert.rejects(runTestImageEdit([...flags, '--length', '1024']), /imageHeightLimit/);
+  assert.deepEqual(sizes, ['2048x2048', '1024x2048', '2048x1024']);
+  assert.deepEqual(await fs.readdir(dir), []);
 });
 
 test('invalid generation stops the edit tester and oversized results are rejected', async t => {

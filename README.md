@@ -652,9 +652,14 @@ Both commands accept `--timeout`, `--config_dir`, and the same provider keys as
 Test the Images API using the configured provider and image model alias.
 
 ```bash
-npm run model:test-image-gen -- --provider art --name my-image-model --output ./sample.png
+npm run model:test-image-gen -- --provider art --name my-image-model --width 1536 --length 1024 --output ./sample.png
 npm run model:test-image-edit -- --provider art --name my-image-model --prompt "A red teapot" --edit-prompt "Make it blue" --output ./edited.png
 ```
+
+Both commands default to 2048 × 2048 pixels. Set `--width` and `--length`
+(height) independently to request a size supported by your provider. The edit
+tester uses the same size for generation and editing. Both commands reject
+results that exceed either requested dimension.
 
 Both prompts are optional. The edit example saves `edited-source.png` before
 uploading it and writes the result to `edited.png`. With no `--output`, the
