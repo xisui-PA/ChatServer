@@ -584,7 +584,13 @@ automatically resending the message.
 
 Provider URLs, model IDs/aliases, and provider-specific `timeoutMs` live in
 `models.json`. Each provider requires an explicit `baseUrl`; requests default to a
-**5-minute** timeout. API keys are stored separately under the provider name:
+**5-minute** timeout. Node's HTTP client uses the longest provider timeout in
+`models.json` for both response headers and gaps between response body chunks.
+A longer `--timeout` on a model test raises both limits for that run. Each
+request still has its own provider or CLI deadline. Connection timeouts and
+WeChat transport settings are independent.
+
+API keys are stored separately under the provider name:
 macOS Keychain, Linux Secret Service (`secret-tool`), or Windows Credential Manager
 (requires the `CredentialManager` PowerShell module).
 

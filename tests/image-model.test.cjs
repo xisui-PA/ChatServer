@@ -10,6 +10,7 @@ const { loadConfig } = require('../src/config');
 const { ChatServer, registerMessager } = require('../src/server');
 const { ImageGenerationPolicy } = require('../src/models/image-generation');
 const { createImage } = require('../src/models/images-client');
+const { reportError } = require('../src/models/cli-support');
 const { ModelRegistry } = require('../src/models/runtime');
 const { runTestImageGen, runTestImageEdit } = require('../src/models/test-image');
 const credentials = require('../src/models/credentials');
@@ -337,6 +338,8 @@ test('image CLI uses the configured alias, generates first, and edits the saved 
   await runTestImageEdit([...flags, '--force', '--edit-prompt', 'color it blue', '--width', '1536', '--length', '1024']);
   assert.deepEqual(requests.map(r => r.url), ['generations', 'generations', 'edits'].map(s => 'http://art.fixture/v1/images/' + s));
   assert.ok(requests.every(r => r.options.headers.Authorization === 'Bearer art-key'));
+  assert.equal(typeof requests[1].options.dispatcher.dispatch, 'function');
+  assert.equal(requests[1].options.dispatcher, requests[2].options.dispatcher);
   assert.equal(JSON.parse(requests[1].options.body).prompt, 'a bird');
   assert.equal(JSON.parse(requests[1].options.body).size, '1536x1024');
   const form = requests[2].options.body;
@@ -366,6 +369,41 @@ test('image CLI defaults dimensions independently and checks sizes before editin
   await assert.rejects(runTestImageEdit([...flags, '--length', '1024']), /imageHeightLimit/);
   assert.deepEqual(sizes, ['2048x2048', '1024x2048', '2048x1024']);
   assert.deepEqual(await fs.readdir(dir), []);
+});
+
+test('image CLI reports request timing and the underlying fetch cause without dumping request data', async t => {
+  const { args, dir } = await fixture(t);
+  const previous = process.exitCode;
+  t.after(() => { process.exitCode = previous; });
+  const lines = [];
+  t.mock.method(console, 'error', line => lines.push(line));
+  const cause = Object.assign(new Error('Headers Timeout Error'), {
+    code: 'UND_ERR_HEADERS_TIMEOUT', headers: { Authorization: 'Bearer art-key' }
+  });
+  t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('fetch failed', { cause }); });
+  await runTestImageGen([...args, '--output', path.join(dir, 'test.png'), '--timeout', '600000']).catch(reportError);
+  assert.equal(process.exitCode, 1);
+  assert.match(lines[1], /failed after \d+ ms \(configured timeout 600000 ms\)/);
+  assert.deepEqual(lines.slice(2), [
+    '[models] fetch failed',
+    '[models] Caused by: Headers Timeout Error [UND_ERR_HEADERS_TIMEOUT]'
+  ]);
+  assert.deepEqual(await fs.readdir(dir), []);
+});
+
+test('model error reporting handles multiple addresses and circular causes', t => {
+  const previous = process.exitCode;
+  t.after(() => { process.exitCode = previous; });
+  const lines = [];
+  t.mock.method(console, 'error', line => lines.push(line));
+  const first = new Error('connect ECONNREFUSED ::1');
+  const cause = new AggregateError([first, new Error('connect ETIMEDOUT 127.0.0.1')]);
+  first.cause = cause;
+  reportError(new TypeError('fetch failed', { cause }));
+  assert.deepEqual(lines, [
+    '[models] fetch failed', '[models] Caused by: AggregateError',
+    '[models] Caused by: connect ECONNREFUSED ::1', '[models] Caused by: connect ETIMEDOUT 127.0.0.1'
+  ]);
 });
 
 test('invalid generation stops the edit tester and oversized results are rejected', async t => {

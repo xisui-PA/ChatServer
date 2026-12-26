@@ -1,6 +1,10 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const timers = require('node:timers/promises');
+const undici = require('undici');
+const { loadTestModel } = require('../src/models/command-support');
+const { createModelDispatcher } = require('../src/models/model-http');
+const { DEFAULT_MODEL_TIMEOUT_MS } = require('../src/limit');
 const { ResponsesApiError, createResponse } = require('../src/models/responses-client');
 const { withModelRetries } = require('../src/models/retry');
 const { ModelRegistry } = require('../src/models/runtime');
@@ -90,6 +94,40 @@ test('individual HTTP calls use native fetch with no separate retry loop', async
   }), /fetch failed/);
   assert.equal(fetch.mock.callCount(), 1);
   assert.deepEqual(waits, []);
+});
+
+test('model HTTP timeouts use the largest configured provider or longer CLI override', async t => {
+  const original = undici.getGlobalDispatcher();
+  const agents = t.mock.method(undici, 'Agent');
+  const providers = [
+    { provider: 'chat', baseUrl: 'http://chat.fixture/v1', timeoutMs: 20000, models: [{ id: 'text', name: 'text' }] },
+    { provider: 'art', baseUrl: 'http://art.fixture/v1', timeoutMs: 900000, models: [{ id: 'image', name: 'image' }] },
+    { provider: 'other', baseUrl: 'http://other.fixture/v1', models: [] }
+  ];
+  t.mock.method(modelStore, 'loadModels', async () => ({ version: 1, providers }));
+  t.mock.method(credentials, 'getModelApiKey', async () => 'fixture-key');
+  const dispatchers = [];
+  t.mock.method(globalThis, 'fetch', async (_, options) => {
+    dispatchers.push(options.dispatcher);
+    return Response.json({ output_text: 'ok', output: [] });
+  });
+  // The longest timeout belongs to an unreferenced provider.
+  const registry = await ModelRegistry.load('/unused', ['chat/text']);
+  await registry.get('chat/text').generate('first', '');
+  await registry.get('chat/text').generate('second', '');
+  assert.equal(typeof dispatchers[0].dispatch, 'function');
+  assert.equal(dispatchers[0], dispatchers[1]);
+  for (const timeout of [10000, 1200000]) {
+    const { endpoint } = await loadTestModel({ values: new Map([
+      ['provider', 'art'], ['name', 'image'], ['timeout', String(timeout)]
+    ]) });
+    assert.equal(endpoint.timeoutMs, timeout);
+  }
+  createModelDispatcher([providers[0], providers[2]]);
+  createModelDispatcher([providers[0]]);
+  assert.deepEqual(agents.mock.calls.map(call => call.arguments[0]),
+    [900000, 900000, 1200000, DEFAULT_MODEL_TIMEOUT_MS, 20000].map(ms => ({ headersTimeout: ms, bodyTimeout: ms })));
+  assert.equal(undici.getGlobalDispatcher(), original);
 });
 
 test('a failed tool round restarts the complete generation rather than retrying that HTTP round', async (t) => {

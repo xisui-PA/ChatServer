@@ -68,11 +68,17 @@ async function testImage(argv: string[], edit: boolean): Promise<void> {
   if (edit) {
     await checkOutput(source, force);
   }
-  const { provider, model, apiKey, timeoutMs } = await loadTestModel(cli);
+  const { provider, model, endpoint } = await loadTestModel(cli);
   const request = async (file: string, prompt: string, references: ImageFile[]): Promise<ImageFile> => {
     console.error(`Testing image ${references.length ? 'editing' : 'generation'} with ${model.name} (${model.id}) via ${provider.provider}...`);
-    const image = await createImage({ baseUrl: provider.baseUrl, model: model.id, apiKey, timeoutMs,
-      prompt, references, format, size, sizeLimit: size });
+    const started = performance.now();
+    let image: ImageFile;
+    try {
+      image = await createImage({ ...endpoint, prompt, references, format, size, sizeLimit: size });
+    } catch (error) {
+      console.error(`[models] Image request failed after ${Math.round(performance.now() - started)} ms (configured timeout ${endpoint.timeoutMs} ms).`);
+      throw error;
+    }
     if (image.mimeType !== `image/${format}`) {
       throw new CliError(`Provider returned ${image.mimeType} for a requested ${format} file.`);
     }

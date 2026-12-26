@@ -88,10 +88,10 @@ export async function runTestTts(argv: string[]): Promise<void> {
   const output = path.resolve(outputOption);
   const force = hasFlag(cli, 'force');
   await checkOutput(output, force);
-  const { provider, model, apiKey, timeoutMs } = await loadTestModel(cli);
+  const { provider, model, endpoint } = await loadTestModel(cli);
   console.error(`Testing TTS ${model.name} (${model.id}) via ${provider.provider}...`);
   const audio = padVoiceAudio(await withModelRetries(() => createSpeech({
-    baseUrl: provider.baseUrl, model: model.id, apiKey, timeoutMs, text, options
+    ...endpoint, text, options
   })));
   await fs.writeFile(output, audio.data, { flag: force ? 'w' : 'wx', mode: 0o600 });
   console.log(`Saved speech to ${output} (${audio.data.byteLength} bytes, including random padding).`);

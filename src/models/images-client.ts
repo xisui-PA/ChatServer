@@ -2,6 +2,7 @@ import { MAX_ENCODED_IMAGE_BYTES, MEDIA_RESPONSE_OVERHEAD_BYTES } from '../limit
 import { ImageFile } from '../messagers/interface';
 import { isRecord, isString } from '../type-guards';
 import { decodeGeneratedImage } from './image-generation';
+import type { ModelEndpoint } from './model-http';
 import { ResponsesApiError, resolveModelTimeoutMs } from './responses-client';
 
 export interface ImageInput {
@@ -15,13 +16,9 @@ export interface ImageModel {
   generateImage(input: ImageInput, signal?: AbortSignal): Promise<ImageFile>;
 }
 
-interface ImageRequest extends ImageInput {
-  baseUrl: string;
-  model: string;
-  apiKey: string;
+interface ImageRequest extends ImageInput, ModelEndpoint {
   /** Requested output size. Chat uses automatic sizing within its separate validation limits. */
   size?: string;
-  timeoutMs?: number;
   signal?: AbortSignal;
 }
 
@@ -96,7 +93,7 @@ export async function createImage(request: ImageRequest): Promise<ImageFile> {
   const deadline = AbortSignal.timeout(timeoutMs);
   const signal = request.signal ? AbortSignal.any([request.signal, deadline]) : deadline;
   try {
-    const response = await fetch(url, { method: 'POST', headers, body, signal, redirect: 'error' });
+    const response = await fetch(url, { method: 'POST', headers, body, signal, redirect: 'error', dispatcher: request.dispatcher });
     if (!response.ok) {
       await response.body?.cancel();
       throw new ResponsesApiError(`Image request to ${endpoint} failed with HTTP ${response.status}.`, response.status);

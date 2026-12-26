@@ -2,6 +2,7 @@ import { LOW_CONTEXT } from '../context-limits';
 import { MAX_MODEL_TOOL_CALLS } from '../limit';
 import { getModelApiKey } from './credentials';
 import { findProvider, loadModels } from './model-store';
+import { createModelDispatcher, ModelEndpoint } from './model-http';
 import { parseModelReference } from './reference';
 import { createResponse, ResponseCitation, ResponseItem, ResponseRequest, ResponseResult, ResponsesApiError, resolveModelTimeoutMs } from './responses-client';
 import { ApiToolDefinition, ApiToolSpec, Tool } from '../tools/interface';
@@ -51,36 +52,25 @@ export interface TextModel {
 /** A model bound to its provider endpoint and credential. */
 class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, ImageModel {
   public constructor(
-    private readonly baseUrl: string,
-    private readonly modelId: string,
-    private readonly apiKey: string,
-    private readonly timeoutMs: number,
+    private readonly endpoint: ModelEndpoint & { timeoutMs: number },
     public readonly supportsImageToolResults = false,
     private readonly limits = LOW_CONTEXT
   ) {}
 
   public generateImage(input: ImageInput, signal?: AbortSignal): Promise<ImageFile> {
-    return createImage({ ...input, baseUrl: this.baseUrl, model: this.modelId, apiKey: this.apiKey,
-      timeoutMs: this.timeoutMs, signal });
+    return createImage({ ...input, ...this.endpoint, signal });
   }
 
   public transcribe(audio: AudioFile, signal?: AbortSignal): Promise<string> {
-    return withModelRetries(() => createTranscription({
-      baseUrl: this.baseUrl, model: this.modelId, apiKey: this.apiKey,
-      audio, timeoutMs: this.timeoutMs, signal
-    }), signal);
+    return withModelRetries(() => createTranscription({ ...this.endpoint, audio, signal }), signal);
   }
 
   public transcribeDetailed(audio: AudioFile, signal?: AbortSignal): Promise<TranscriptionResult> {
-    return withModelRetries(() => createTranscriptionResult({
-      baseUrl: this.baseUrl, model: this.modelId, apiKey: this.apiKey,
-      audio, timeoutMs: this.timeoutMs, signal
-    }), signal);
+    return withModelRetries(() => createTranscriptionResult({ ...this.endpoint, audio, signal }), signal);
   }
 
   public synthesize(text: string, options?: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<AudioFile> {
-    return withModelRetries(() => createSpeech({ baseUrl: this.baseUrl, model: this.modelId, apiKey: this.apiKey,
-      text, options, timeoutMs: this.timeoutMs, signal }), signal);
+    return withModelRetries(() => createSpeech({ ...this.endpoint, text, options, signal }), signal);
   }
 
   public async generate(
@@ -113,13 +103,10 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, Image
     const apiTools = options.apiTools ?? [];
     if (localTools.length === 0 && apiTools.length === 0) {
       const result = await createResponse({
-        baseUrl: this.baseUrl,
-        model: this.modelId,
-        apiKey: this.apiKey,
+        ...this.endpoint,
         input,
         instructions,
         reasoningEffort: options.reasoningEffort,
-        timeoutMs: this.timeoutMs,
         signal
       });
       return result;
@@ -130,13 +117,13 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, Image
     if (signal?.aborted) {
       controller.abort();
     }
-    const timer = setTimeout(cancel, this.timeoutMs);
+    const timer = setTimeout(cancel, this.endpoint.timeoutMs);
     try {
       return await this.generateWithTools(input, instructions, localTools, apiTools, controller.signal,
         options.reasoningEffort, options.imageGeneration, options.generated, options.onGeneratedImages);
     } catch (error) {
       if (controller.signal.aborted && !signal?.aborted) {
-        throw new ResponsesApiError(`Model "${this.modelId}" timed out after ${this.timeoutMs} ms.`);
+        throw new ResponsesApiError(`Model "${this.endpoint.model}" timed out after ${this.endpoint.timeoutMs} ms.`);
       }
       throw error;
     } finally {
@@ -215,13 +202,10 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, Image
       }
       try {
         result = await createResponse({
-          baseUrl: this.baseUrl,
-          model: this.modelId,
-          apiKey: this.apiKey,
+          ...this.endpoint,
           input: history,
           instructions,
           reasoningEffort,
-          timeoutMs: this.timeoutMs,
           signal,
           tools: available.length > 0 ? available : otherDefinitions,
           toolChoice: available.length === 0 ? 'none' : 'auto',
@@ -355,6 +339,7 @@ export class ModelRegistry {
       return { reference, provider, model };
     });
     const keys = new Map<string, string>();
+    const dispatcher = createModelDispatcher(file.providers);
     for (const { reference, provider, model } of bindings) {
       let apiKey = keys.get(provider.provider);
       if (apiKey === undefined) {
@@ -362,7 +347,8 @@ export class ModelRegistry {
         keys.set(provider.provider, apiKey);
       }
       registry.models.set(reference, new ProviderModel(
-        provider.baseUrl, model.id, apiKey, resolveModelTimeoutMs(provider.timeoutMs), model.supportsImageToolResults ?? false, limits
+        { baseUrl: provider.baseUrl, model: model.id, apiKey, timeoutMs: resolveModelTimeoutMs(provider.timeoutMs), dispatcher },
+        model.supportsImageToolResults ?? false, limits
       ));
     }
     return registry;

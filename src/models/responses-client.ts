@@ -1,6 +1,7 @@
 import { DEFAULT_MODEL_TIMEOUT_MS, MAX_TIMER_MS } from '../limit';
 import { ApiToolDefinition, ToolDefinition } from '../tools/interface';
 import { isNumber, isRecord, isString } from '../type-guards';
+import type { ModelEndpoint } from './model-http';
 
 /** Validates durations against Node's timer range, including programmatic callers. */
 export function resolveModelTimeoutMs(value: unknown = DEFAULT_MODEL_TIMEOUT_MS): number {
@@ -21,13 +22,7 @@ export interface ResponseCitation {
 /**
  * Options for a single OpenAI Responses API call.
  */
-export interface ResponseRequest {
-  /** Base URL of the API, for example `https://api.openai.com/v1`. */
-  baseUrl: string;
-  /** Model identifier, for example `gpt-4.1-mini`. */
-  model: string;
-  /** Bearer token used for authorization. */
-  apiKey: string;
+export interface ResponseRequest extends ModelEndpoint {
   /** Prompt or conversation input sent as `input`. */
   input: string | readonly ResponseItem[];
   /** Tools available this round. An empty array keeps the tool cycle stateless after the last call. */
@@ -42,8 +37,6 @@ export interface ResponseRequest {
   reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   /** Extra request headers. */
   headers?: Record<string, string>;
-  /** Request timeout in milliseconds. Defaults to 5 minutes. */
-  timeoutMs?: number;
   /** Optional caller cancellation, in addition to the request timeout. */
   signal?: AbortSignal;
 }
@@ -197,6 +190,7 @@ export async function createResponse(request: ResponseRequest): Promise<Response
 
   try {
     const response = await fetch(url, {
+      dispatcher: request.dispatcher,
       method: 'POST',
       headers,
       body: JSON.stringify(body),

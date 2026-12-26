@@ -1,6 +1,7 @@
 import path from 'node:path';
 import * as readline from 'node:readline/promises';
 import { getDefaultConfigDir } from '../config-dir';
+import { isRecord, isString } from '../type-guards';
 
 /**
  * Raised for invalid command-line usage.
@@ -187,11 +188,29 @@ export function promptHidden(question: string): Promise<string> {
   });
 }
 
-/**
- * Prints an error and marks the process as failed.
- */
+/** Show network causes without dumping stacks, request data, or socket objects. */
 export function reportError(error: unknown): void {
-  const message = error instanceof Error ? error.message : String(error);
-  console.error(`[models] ${message}`);
   process.exitCode = 1;
+  const seen = new Set<unknown>();
+  function print(failure: unknown, prefix: string): void {
+    if (seen.has(failure) || seen.size >= 10) {
+      return;
+    }
+    seen.add(failure);
+    const details = isRecord(failure) ? failure : undefined;
+    const message = isString(details?.message) && details.message ? details.message
+      : failure instanceof Error ? failure.name : details ? 'Unknown error' : String(failure);
+    const code = isString(details?.code) ? ` [${details.code}]` : '';
+    console.error(`[models] ${prefix}${message}${code}`);
+    if (details?.cause !== undefined) {
+      print(details.cause, 'Caused by: ');
+    }
+    // A hostname can resolve to several addresses with distinct connection failures.
+    if (failure instanceof AggregateError) {
+      for (const child of failure.errors) {
+        print(child, 'Caused by: ');
+      }
+    }
+  }
+  print(error, '');
 }
