@@ -13,6 +13,7 @@ import { AudioFile, ImageFile } from '../messagers/interface';
 import { createTranscription, createTranscriptionResult, TranscriptionModel, TranscriptionResult } from './transcriptions-client';
 import { createSpeech, SpeechModel } from './speech-client';
 import { generatedImages, ImageGenerationPolicy } from './image-generation';
+import { createImage, ImageInput, ImageModel } from './images-client';
 import { isObject, isRecord, isString } from '../type-guards';
 
 /** Per-request generation settings; never mutate a shared model's defaults. */
@@ -48,7 +49,7 @@ export interface TextModel {
 }
 
 /** A model bound to its provider endpoint and credential. */
-class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
+class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, ImageModel {
   public constructor(
     private readonly baseUrl: string,
     private readonly modelId: string,
@@ -57,6 +58,11 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
     public readonly supportsImageToolResults = false,
     private readonly limits = LOW_CONTEXT
   ) {}
+
+  public generateImage(input: ImageInput, signal?: AbortSignal): Promise<ImageFile> {
+    return createImage({ ...input, baseUrl: this.baseUrl, model: this.modelId, apiKey: this.apiKey,
+      timeoutMs: this.timeoutMs, signal });
+  }
 
   public transcribe(audio: AudioFile, signal?: AbortSignal): Promise<string> {
     return withModelRetries(() => createTranscription({
@@ -142,7 +148,7 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
   /** Replays every output item and executes only configured local function calls. */
   private async generateWithTools(
     input: string | readonly ResponseItem[],
-    instructions: string,
+    baseInstructions: string,
     localTools: readonly Tool[],
     apiTools: readonly ApiToolDefinition[],
     signal: AbortSignal,
@@ -152,16 +158,12 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
     onGeneratedImages?: GenerationOptions['onGeneratedImages']
   ): Promise<ResponseResult & { images: readonly ImageFile[] }> {
     const runner = new ToolRunner(localTools, this.limits.maxToolOutputChars);
-    const initial: ResponseItem[] = [
-      ...(isString(input) ? [{ role: 'user', content: input }] : input),
-      ...generated.output
-    ];
-    if (generated.images.length > 0) {
-      instructions += '\nAn image was already generated for this request before a later model round failed. Its output is included as context and the application will deliver the same image with your final reply. Do not generate another image or claim image generation is unavailable; finish the reply using this completed artifact.';
-    }
-    const turns: ResponseItem[][] = [];
+    const initial = isString(input) ? [{ role: 'user', content: input }] : input;
+    const turns: ResponseItem[][] = generated.output.length ? [[...generated.output]] : [];
     const localDefinitions = localTools.map((tool) => tool.definition);
-    const definitions = [...localDefinitions, ...apiTools];
+    const allDefinitions = [...localDefinitions, ...apiTools];
+    const otherDefinitions = allDefinitions.filter(tool => tool.type !== 'image_generation' &&
+      !(tool.type === 'function' && tool.name === 'image_generation'));
     const citations = new Map<string, ResponseCitation>();
     const images = generated.images;
     let usedCalls = 0;
@@ -170,7 +172,11 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
     // Local rounds share a call budget; the final answer may still use hosted tools.
     for (let round = 0; round <= MAX_MODEL_TOOL_CALLS; round += 1) {
       signal.throwIfAborted();
-      let history = [...initial, ...turns.flat()];
+      // Completion must survive both history pruning and whole-generation retries.
+      const instructions = images.length === 0 ? baseInstructions : baseInstructions +
+        '\nImage already generated for delivery. Do not regenerate or report it unavailable.';
+      const definitions = images.length === 0 ? allDefinitions : otherDefinitions;
+      let history: readonly ResponseItem[] = [...initial, ...turns.flat()];
       let inputTokens = modelInputTokens(history, instructions, definitions);
       // Remove entire completed rounds, keeping calls paired with their results.
       while (turns.length > 1 && inputTokens > this.limits.modelInputTokens) {
@@ -180,7 +186,9 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
       }
       if (inputTokens > this.limits.modelInputTokens) {
         turns.length = 0;
-        history = [...initial, { role: 'user', content: 'Tool history exceeded the input budget. Answer from the conversation and report that the tool results could not be retained.' }];
+        history = [...initial, { role: 'user', content: images.length > 0
+          ? 'Tool history exceeded the input budget. Answer using the conversation and the completed image generation.'
+          : 'Tool history exceeded the input budget. Answer from the conversation and report that the tool results could not be retained.' }];
         usedCalls = MAX_MODEL_TOOL_CALLS;
         usedApiCalls = MAX_MODEL_TOOL_CALLS;
         // Direct callers may have used the entire window before the first tool call.
@@ -190,10 +198,8 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
         }
         assertInputBudget(history, instructions, definitions, this.limits.modelInputTokens);
       }
-      let available = [
-        ...(usedCalls < MAX_MODEL_TOOL_CALLS ? localDefinitions : []),
-        ...(usedApiCalls < MAX_MODEL_TOOL_CALLS ? apiTools : [])
-      ];
+      let available = definitions.filter(tool =>
+        (tool.type === 'function' ? usedCalls : usedApiCalls) < MAX_MODEL_TOOL_CALLS);
       const reservation = images.length === 0 && available.some((tool) => tool.type === 'image_generation')
         ? await imageGeneration?.reserve() : undefined;
       if (reservation === undefined) {
@@ -217,7 +223,7 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
           reasoningEffort,
           timeoutMs: this.timeoutMs,
           signal,
-          tools: available.length > 0 ? available : definitions.filter((tool) => tool.type !== 'image_generation'),
+          tools: available.length > 0 ? available : otherDefinitions,
           toolChoice: available.length === 0 ? 'none' : 'auto',
           maxToolCalls: reservation !== undefined ? 1 :
             available.some((tool) => tool.type !== 'function') ? MAX_MODEL_TOOL_CALLS - usedApiCalls : undefined
@@ -294,6 +300,10 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel {
           })
           : { output: JSON.stringify({ ok: false, error: 'Tool budget exhausted; answer using existing results.' }), images: [] };
         usedCalls += 1;
+        if (toolOutput.generatedImage) {
+          images.push(toolOutput.generatedImage);
+          await onGeneratedImages?.([toolOutput.generatedImage]);
+        }
         const content: Record<string, unknown>[] = [];
         for (const image of toolOutput.images) {
           content.push({ type: 'input_text', text: JSON.stringify({
@@ -362,6 +372,14 @@ export class ModelRegistry {
     const model = this.models.get(reference);
     if (model === undefined) {
       throw new Error(`Model "${reference}" has not been loaded.`);
+    }
+    return model;
+  }
+
+  public getImageModel(reference: string): ImageModel {
+    const model = this.models.get(reference);
+    if (model === undefined) {
+      throw new Error(`Image model "${reference}" has not been loaded.`);
     }
     return model;
   }

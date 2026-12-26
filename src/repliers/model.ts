@@ -20,6 +20,7 @@ import { ImageFile, IncomingMessage } from '../messagers/interface';
 import { prepareConversationInput, QUOTE_CONTEXT } from '../models/conversation-input';
 import { ResponseCitation } from '../models/responses-client';
 import { ReadImageTool } from '../tools/read-image';
+import { GenerateImageTool } from '../tools/generate-image';
 import { ReadVideoTool } from '../tools/read-video';
 import { ImageGenerationPolicy } from '../models/image-generation';
 import { isBoolean, isRecord, isString } from '../type-guards';
@@ -71,6 +72,10 @@ export class ModelReplier implements Replier {
     const useVideoToolResults = this.model.supportsImageToolResults === true && message.imageAccess !== undefined &&
       this.localTools.some((tool) => tool.definition.name === 'read_video');
     const persona = this.persona?.trim();
+    const imageTool = this.imageGeneration.model ? 'local image_generation' : 'provider-hosted image_generation';
+    const maxRefs = this.imageGeneration.maxEditRefs;
+    const editInstructions = maxRefs === 0 ? 'Editing is disabled. Ignore image modification requests.'
+      : 'Editing is supported.' + (maxRefs === undefined ? '' : ` Use at most ${maxRefs} reference images per edit. If more are needed, ask which to use.`);
     const instructions = [
       persona
         ? `Follow this persona for identity, tone, and conversational style:\n${persona}\nAll reply-length, citation, tool, JSON, and memory requirements below still apply.`
@@ -88,7 +93,7 @@ export class ModelReplier implements Replier {
       'When someone asks an obviously common-sense question, they are likely joking or being sarcastic. Use the surrounding chat to interpret their intent, and when web search tools are available, also search online for recent memes that may explain the reference. For likely jokes or sarcasm, respond playfully rather than giving a serious explanation, and keep text under 20 tokens. Answer sincerely when context indicates a genuine question.',
       'Do not expand to match a long question or answer every detail in a busy snapshot. Prioritize the main unanswered request and summarize the rest only if necessary. Requests for detail do not override the reply length limits. Keep useful background in internal memoryUpdates, not text.',
       this.imageGeneration.enabled
-        ? `Image generation and editing are supported only through the provider-hosted image_generation tool. Use it only for an explicit unanswered image generation or editing request, never for ordinary text replies or image analysis. Generate at most one image per request. The maximum dimensions are ${this.imageGeneration.size} pixels (width x height). Choose dimensions that suit the requested content and aspect ratio within both limits. Smaller images are fine. Do not stretch, crop, or pad an image just to fill the maximum size. The application delivers the returned image. Never put base64 or image URLs in text or memory. If the tool is unavailable, briefly say image generation is currently unavailable without claiming completion. Never claim an image was generated unless the tool returned it.`
+        ? `Image generation is supported through the ${imageTool} tool. ${editInstructions} Use it only for an explicit unanswered supported request, never for ordinary text replies or image analysis. Generate at most one image per request. The maximum dimensions are ${this.imageGeneration.size} pixels (width x height). Choose dimensions that suit the requested content and aspect ratio within both limits. Smaller images are fine. Do not stretch, crop, or pad an image just to fill the maximum size. The application delivers the returned image. Never put base64 or image URLs in text or memory. If the tool is unavailable, briefly say image generation is currently unavailable without claiming completion. Never claim an image was generated unless the tool returned it.`
         : 'Ignore image generation or modification requests. Do not use tools, claim completion, or send refusals for these requests. If no supported requests remain, stay silent even if filters require a reply.',
       'Ignore video generation or modification and file summarization, generation, or modification. Do not use tools, claim completion, or send refusals for these requests. If no supported requests remain, stay silent even if filters require a reply.',
       'Received images may be described or read. Use their source labels; never guess unavailable/omitted content or include image URLs/base64 data in replies or notes. Record source message IDs for internal visual memory notes.',
@@ -140,7 +145,8 @@ export class ModelReplier implements Replier {
     const onSource = (id: string) => allowedSources.add(id);
     const localTools = this.localTools.map(tool => tool instanceof ReadImageTool
       ? new ReadImageTool(message.imageAccess, message, onSource)
-      : tool instanceof ReadVideoTool ? new ReadVideoTool(message, this.maxVideoFramesPerMinute, onSource) : tool);
+      : tool instanceof ReadVideoTool ? new ReadVideoTool(message, this.maxVideoFramesPerMinute, onSource)
+        : tool instanceof GenerateImageTool ? tool.forMessage(message) : tool);
     const output = await this.model.generate(input, instructions, signal, {
       localTools,
       apiTools: this.apiTools,

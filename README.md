@@ -252,9 +252,8 @@ Each `chats` entry has a `messager` and optional `filters`:
 | `messager.memoryTokenLimit` | Exact per-conversation budget for notes and confirmed replies, overriding the startup preset |
 | `messager.persona` | Optional replier identity, tone, and conversational style |
 | `messager.mainAccount` | Optional exact sender ID allowed to query `/status` in a direct chat |
-| `messager.localTools` | Local tool names or `{ "type": "name" }` objects; omitted enables all five built-ins, `[]` disables local tools |
+| `messager.localTools` | Local tool names or `{ "type": "name" }` objects. Omit for the default tools, including `image_generation` when an image model is configured. Use `[]` to disable local tools. |
 | `messager.apiTools` | Hosted tool type strings or definition objects; omitted or `[]` enables none |
-| `messager.imageGeneration` | Optional boolean; omitted enables generation when `apiTools` includes `image_generation`; `true` adds that tool, `false` removes it |
 | `messager.imageWidthLimit` | Maximum generated image width in pixels, defaulting to 1920 / 2560 / 3840 for low / high / xhigh |
 | `messager.imageHeightLimit` | Maximum generated image height in pixels, defaulting to 1088 / 1440 / 2160 for low / high / xhigh |
 | `messager.weeklyImageGenLimit` | Weekly image generation allowance shared across conversations. Defaults to `70` when neither limit is set. Set to `0` to disable generation. |
@@ -263,6 +262,8 @@ Each `chats` entry has a `messager` and optional `filters`:
 | `filters` | Ordered filters; omitted or `[]` skips filtering |
 | `stt` | Optional object with `type: "model"`, required `model`, and optional `audioConversionCmd`; omitted disables voice input and video transcription |
 | `tts` | Optional `{ "type": "model", "model": "provider/model-id", "options": { ... } }` for explicitly requested voice replies |
+| `imageGen` | Optional dedicated model for the local `image_generation` tool. Requires `type: "model"` and a `model` reference from `models.json`. Takes precedence over hosted generation. |
+| `imageGen.maxEditRefs` | Maximum number of reference images per local edit, including the image being edited. Set to `0` for generation only. Omit for no application limit. |
 
 The former `messager.tools` field has been replaced by `messager.localTools`;
 rename it in existing configurations. The old field is rejected with a migration
@@ -295,8 +296,7 @@ definitions are rejected here: register application-executed functions as local
 tools instead. Hosted tools must finish at the provider; text and generated image
 results are supported. Client execution, approval exchanges, and other generated
 artifacts are not implemented. Filters and formatting repairs receive no hosted
-tools. Set both fields to `[]` and omit or disable `imageGeneration` to disable
-all tool calling.
+tools. Set both `localTools` and `apiTools` to `[]` to disable all tool calling.
 
 Each generation attempt allows up to eight local calls and eight hosted calls
 across its model rounds, under the provider's existing timeout. Hosted requests
@@ -306,25 +306,65 @@ items, including hosted calls and reasoning, are replayed when local calls need
 another round. Full-generation retries can repeat hosted calls and their charges;
 completed image artifacts are preserved and reused across these retries.
 
-Image generation uses the replier's provider-hosted
-[`image_generation` Responses tool](https://developers.openai.com/api/docs/guides/tools-image-generation).
-The selected provider/model must support this tool; there is no separate image
-provider or fallback. Put these settings inside `messager`:
+### Image generation and editing
+
+To use a dedicated image model, add it with `model:add` and put `imageGen`
+alongside `messager`, `stt` and `tts` in the relevant `chats` entry. This example
+permits two images per edit and up to 70 generated or edited images per week.
 
 ```json
 {
-  "imageGeneration": true,
+  "messager": {
+    "name": "wechat",
+    "replier": "local/your-chat-model-id",
+    "localTools": ["image_generation"],
+    "weeklyImageGenLimit": 70
+  },
+  "imageGen": {
+    "type": "model",
+    "model": "art/your-image-model-id",
+    "maxEditRefs": 2
+  }
+}
+```
+
+The replier calls the local `image_generation` function. If you set `localTools`
+explicitly, include `"image_generation"` in that list. The image provider can be
+different from the replier's provider. It must support the
+[OpenAI Images API](https://developers.openai.com/api/docs/guides/image-generation)
+and return one base64 image in `data[0].b64_json`. ChatServer sends a JSON
+request to `POST <baseUrl>/images/generations` for new images. For edits it
+resolves the requested image IDs within the conversation and uploads the
+selected PNG, JPEG or WebP files to `POST <baseUrl>/images/edits` in order.
+This also works with previously generated images. Missing or excess references
+stop the edit before upload. Provider limits still apply when `imageGen.maxEditRefs`
+is omitted. Setting it to zero leaves generation and image analysis available.
+
+Without `imageGen`, the replier can use the provider-hosted
+[`image_generation` Responses tool](https://developers.openai.com/api/docs/guides/tools-image-generation).
+To enable it, put these settings inside `messager`.
+
+```json
+{
+  "apiTools": ["image_generation"],
   "weeklyImageGenLimit": 70
 }
 ```
 
-Alternatively, include `"image_generation"` in `apiTools` and omit
-`imageGeneration` to detect support from that selection. A definition object can
-specify provider options such as `quality` or the hosted image `model`. Explicit
-`imageGeneration: false` overrides that tool selection. The reply model generates
+An `image_generation` definition object in `apiTools` can
+specify provider options such as `quality` or the hosted image `model`. The provider
+controls edit reference limits for hosted generation. The reply model generates
 or edits images only for explicit requests. Model filters recognize these requests
 when generation is enabled, and WeChat sends returned bytes as image messages,
 with an optional caption. Image-only responses are supported.
+
+**Migration** — Remove `messager.imageGeneration` from existing configs before
+startup. If you used `true` for hosted generation, include `"image_generation"`
+in `apiTools`. If you used `false`, remove both image tool selections and
+`imageGen`, or set the configured daily or weekly image limit to `0`.
+For a dedicated model, move `messager.imageGenModel` to `imageGen.model` and
+`messager.maxImageEditRefs` to `imageGen.maxEditRefs`, and set `imageGen.type`
+to `"model"`. For hosted generation, remove the old fields without adding `imageGen`.
 
 `imageWidthLimit` and `imageHeightLimit` are independent integer pixel limits from
 1 to 16384. Each omitted dimension uses the startup `tokenUsageMode` default.
@@ -346,7 +386,11 @@ ChatServer requests JPEG with `output_compression` set to 90. An explicit PNG
 format or transparent background in the hosted tool requests PNG instead.
 ChatServer accepts JPEG and PNG results and checks the actual bytes against
 both dimension limits and the 5 MiB limit per image. JPEGs must include a
-frame header, nonempty scan data and an end marker.
+frame header, nonempty scan data and an end marker. PNGs must have a complete
+header, valid chunk checksums, a complete compressed pixel stream and a final
+end marker. Indexed PNGs must include a palette sized for their bit depth
+before the image data. Decompressed PNG scanlines must match the header and fit within
+128 MiB, even when custom dimension limits allow larger images.
 Image bytes stay outside reply JSON and conversation memory.
 Confirmed memory records an image-delivery marker, any caption, and `imageIds`
 linking the reply to its generated cache entries. These IDs count toward the
@@ -387,14 +431,17 @@ a saved copy. If storage cannot accept a copy, the running server keeps the
 correction in memory for retry. When a reservation cannot be saved, ChatServer
 logs a warning and continues with text replies.
 
-Before each image-capable provider request, ChatServer
-reserves one slot and sets `max_tool_calls: 1` (also limiting other hosted calls
+The local tool reserves one slot immediately before calling the Images API.
+It makes at most one provider request per reply, including retries of the chat model.
+For hosted generation, ChatServer reserves one slot before each image-capable
+request and sets `max_tool_calls: 1` (also limiting other hosted calls
 in that response). An unused slot is released when a response confirms no image
 call occurred. Ambiguous provider failures retain their reservation; failed
 delivery or rejected image bytes do not refund generation charges. Once an image
 is generated, further local-tool rounds and model retries cannot generate another
-for that reply. When quota is exhausted, image generation is removed from the
-request and text replies remain available. WeChat image delivery stages the JPEG or PNG with
+for that reply. When quota is exhausted, the hosted tool is removed and the local
+tool reports that generation is unavailable. Text replies remain available.
+WeChat image delivery stages the JPEG or PNG with
 `POST /v1/accounts/{account}/uploads`, then sends
 `{ "kind": "image", "threadId": ..., "sourceId": ..., "imageQuality": "original" }`
 to `POST /sends` with a fresh `Idempotency-Key`. Every image send requires an
@@ -574,6 +621,8 @@ after changing model settings.
 | `npm run model:test` | Send a test prompt to a configured model |
 | `npm run model:test-stt` | Transcribe a local audio file with a configured STT model |
 | `npm run model:test-tts` | Synthesize speech and save a WAV with the same padding as WeChat replies |
+| `npm run model:test-image-gen` | Generate a test image and save it locally |
+| `npm run model:test-image-edit` | Run the generation test first, then edit that image and save both files |
 | `npm run model:remove` | Remove a model and its provider/key if no models remain |
 
 Append `-- --config_dir ./chatserver-config` to select the quick start directory.
@@ -599,6 +648,21 @@ TTS accepts `--options` with a JSON object matching `tts.options`; `--voice` ove
 its voice setting. Output defaults to `tts-test.wav`; use `--force` to overwrite.
 Both commands accept `--timeout`, `--config_dir`, and the same provider keys as
 `model:test`. File paths resolve from the current directory.
+
+Test the Images API using the configured provider and image model alias.
+
+```bash
+npm run model:test-image-gen -- --provider art --name my-image-model --output ./sample.png
+npm run model:test-image-edit -- --provider art --name my-image-model --prompt "A red teapot" --edit-prompt "Make it blue" --output ./edited.png
+```
+
+Both prompts are optional. The edit example saves `edited-source.png` before
+uploading it and writes the result to `edited.png`. With no `--output`, the
+commands use `image-gen-test.png` and `image-edit-test.png` respectively.
+Choose a `.jpg` or `.jpeg` extension for JPEG. Use `--force` to overwrite files.
+Both commands accept `--config_dir` and a per-request `--timeout` in milliseconds.
+These tests bypass messager quotas and send no chat messages. The provider may
+bill one request for generation and two for the edit test.
 
 `--name` selects a model's CLI alias (defaults to its ID). Update accepts `--model`
 to change its API ID and `--new-name` to rename its alias. If the API ID changes,
@@ -934,7 +998,8 @@ Omitting `tts` keeps replies in text. Restart after configuration changes.
   keeps at most 30 images and 64 MiB of cache JSON, evicting the oldest first.
   Recent cached-image labels have a 1,000 / 2,000 / 4,000 token allowance (low / high / xhigh). IDs retained in
   memory can still retrieve images omitted from that list. Without either visual lookup tool,
-  received images are attached directly without persistent image caching.
+  received images are attached directly. Local image editing also enables persistent
+  image caching so `image_generation` can resolve references by ID.
   Generated images are always cached before delivery; `read_image` is required
   for model inspection of these cached artifacts.
 - **Replies:** Normally 1–2 short sentences, with a 150-token target and 200-token

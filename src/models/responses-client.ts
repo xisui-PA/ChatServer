@@ -30,7 +30,7 @@ export interface ResponseRequest {
   apiKey: string;
   /** Prompt or conversation input sent as `input`. */
   input: string | readonly ResponseItem[];
-  /** Local function declarations and provider-hosted tools available during generation. */
+  /** Tools available this round. An empty array keeps the tool cycle stateless after the last call. */
   tools?: readonly (ToolDefinition | ApiToolDefinition)[];
   /** Disable further tool calls when the per-reply budget has been consumed. */
   toolChoice?: 'auto' | 'none';
@@ -170,11 +170,13 @@ export async function createResponse(request: ResponseRequest): Promise<Response
     model: request.model,
     input: request.input
   };
-  if (request.tools !== undefined && request.tools.length > 0) {
+  if (request.tools !== undefined) {
+    // Tool history is replayed locally, including on the final round with no tools left.
+    body.store = false;
+  }
+  if (request.tools?.length) {
     body.tools = request.tools;
     body.tool_choice = request.toolChoice ?? 'auto';
-    // Replay the complete output locally, including any encrypted reasoning.
-    body.store = false;
     body.include = ['reasoning.encrypted_content'];
     if (request.maxToolCalls !== undefined) {
       body.max_tool_calls = request.maxToolCalls;

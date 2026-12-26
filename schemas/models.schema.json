@@ -51,7 +51,7 @@
           "type": "string",
           "format": "uri",
           "pattern": "^https?://",
-          "description": "Required API base URL: Responses-compatible for chat models, audio/transcriptions-compatible for STT models. Omit endpoint suffixes such as /responses. There is no default."
+          "description": "Required API base URL for chat, audio or image models. Omit endpoint suffixes such as /responses, /audio/speech or /images/generations."
         },
         "timeoutMs": {
           "type": "integer",

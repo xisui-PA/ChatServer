@@ -20,7 +20,9 @@ import { createMessager } from './messagers/registry';
 import { Replier } from './repliers/interface';
 import { ModelReplier } from './repliers/model';
 import { ModelRegistry } from './models/runtime';
+import { withImageEditAccess } from './models/conversation-input';
 import { createTools } from './tools/registry';
+import { GenerateImageTool } from './tools/generate-image';
 import { ConversationMemoryStore, MemoryCompactor } from './conversations/memory-store';
 import { summaryInstructions } from './conversations/memory-budget';
 import { modelMemory } from './conversations/memory-format';
@@ -33,7 +35,7 @@ import { VoiceTranscriber } from './models/voice-transcriber';
 import { VideoTranscriber } from './models/video-transcriber';
 import { MessagerContextFile } from './messagers/context-file';
 import { VoiceSynthesizer } from './models/voice-synthesizer';
-import { ImageGenerationPolicy } from './models/image-generation';
+import { ImageGenerationPolicy, supportsImageGeneration } from './models/image-generation';
 import { isString } from './type-guards';
 import { createVerboseLog, Trace, traceId, traceMessages } from './verbose-log';
 
@@ -65,6 +67,7 @@ interface ResolvedChat {
   memoryTokenLimit: number;
   compactMemory?: MemoryCompactor;
   imageLookupEnabled?: boolean;
+  imageEditEnabled?: boolean;
   stt?: VoiceTranscriber;
   videoStt?: VideoTranscriber;
   tts?: VoiceSynthesizer;
@@ -193,7 +196,6 @@ export class ChatServer {
       const replier = typeof definition.messager.replier === 'string' ? { model: definition.messager.replier } : definition.messager.replier;
       const memoryTokenLimit = definition.messager.memoryTokenLimit ?? this.limits.memoryTokenLimit;
       const model = models.get(replier.model);
-      const localTools = createTools(definition.messager.localTools, this.limits);
       const options = definition.messager.options ?? {};
       const messager = createMessager(definition.messager.name, options, {
         chatName: name, configDir: this.configDir, mainAccount: definition.messager.mainAccount, trace
@@ -202,13 +204,19 @@ export class ChatServer {
       const scope = () => JSON.stringify([definition.messager.name,
         messager.getAccountScope?.() ?? [options.baseUrl, options.accountId], chatIds]);
       quotaScopes.push(scope);
-      const imageGeneration = new ImageGenerationPolicy(definition.messager, definition.messager.apiTools, this.limits.mode, () => {
+      const imageSettings = { ...definition.messager, imageGen: definition.imageGen };
+      const imageGeneration = new ImageGenerationPolicy(imageSettings, definition.messager.apiTools, this.limits.mode, () => {
         // Only identical routes need an ordinal. Other pipelines can move without inheriting usage.
         const identity = scope();
         const ordinal = quotaScopes.slice(0, index).filter(previous => previous() === identity).length;
         const key = createHash('sha256').update(JSON.stringify([identity, ordinal])).digest('hex');
         return path.join(this.configDir, 'image-generation', `${key}.usage.json`);
       });
+      const imageTool = imageGeneration.enabled && imageGeneration.model
+        ? new GenerateImageTool(models.getImageModel(imageGeneration.model), imageGeneration) : undefined;
+      const selected = definition.messager.localTools?.filter(tool =>
+        imageGeneration.enabled || (isString(tool) ? tool : tool.type) !== 'image_generation');
+      const localTools = createTools(selected, this.limits, imageTool);
       const speech = definition.stt === undefined ? undefined : {
         ...definition.stt, transcriber: models.getTranscriber(definition.stt.model)
       };
@@ -225,6 +233,7 @@ export class ChatServer {
         ),
         memoryTokenLimit,
         imageLookupEnabled: localTools.some((tool) => ['read_image', 'read_video'].includes(tool.definition.name)),
+        imageEditEnabled: imageTool !== undefined && imageGeneration.maxEditRefs !== 0,
         contextFile: new MessagerContextFile(this.configDir, definition.messager.name),
         tts: definition.tts === undefined ? undefined : new VoiceSynthesizer(
           models.getSynthesizer(definition.tts.model), definition.tts.options
@@ -244,6 +253,7 @@ export class ChatServer {
             model: spec.model === undefined ? undefined : models.get(spec.model),
             modelReference: spec.model,
             imageGenerationEnabled: imageGeneration.enabled,
+            maxImageEditRefs: imageGeneration.maxEditRefs,
             maxVideoFramesPerMinute: spec.maxVideoFramesPerMinute,
             signal: this.shutdown.signal
           })
@@ -264,6 +274,7 @@ export class ChatServer {
       await this.videos.start();
       const references = this.options.chats.flatMap((chat) => [
         typeof chat.messager.replier === 'string' ? chat.messager.replier : chat.messager.replier.model,
+        ...(chat.imageGen && supportsImageGeneration({ ...chat.messager, imageGen: chat.imageGen }) ? [chat.imageGen.model] : []),
         ...(chat.stt === undefined ? [] : [chat.stt.model]),
         ...(chat.tts === undefined ? [] : [chat.tts.model]),
         ...chat.filters.flatMap((filter) => filter.model === undefined ? [] : [filter.model])
@@ -692,6 +703,9 @@ export class ChatServer {
       throw new SupersededTurnError();
     }
     chat.trace?.(`replier started filterOutcome=${outcome}`);
+    if (chat.imageEditEnabled && !message.imageAccess) {
+      message = withImageEditAccess(message, this.images.forConversation(memoryKey, canRead));
+    }
     const result = await chat.replier.replyTo(message, outcome, this.shutdown.signal);
     chat.trace?.(`replier decision=${result.reply ? 'reply' : 'silent'}`);
     // Custom repliers may return image bytes without invoking the immediate artifact sink.

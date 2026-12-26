@@ -83,6 +83,7 @@ test('both empty tool lists omit tools and hosted-only requests forward definiti
   const f = await fixture(t, () => ({ output: [textItem('Done')] }));
   assert.equal(await f.model.generate('Hi', 'Answer', undefined, { localTools: [], apiTools: [] }), 'Done');
   assert.equal(f.requests[0].tools, undefined);
+  assert.equal(f.requests[0].store, undefined);
   assert.equal(f.requests[0].max_tool_calls, undefined);
   assert.equal(await f.model.generate('Hi', 'Answer', undefined, { localTools: [], apiTools }), 'Done');
   assert.deepEqual(f.requests[1].tools, apiTools);

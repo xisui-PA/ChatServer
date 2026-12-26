@@ -30,7 +30,7 @@ export interface ModelEntry {
 export interface ProviderConfig {
   /** Provider name, also the credential manager account for its API key. */
   provider: string;
-  /** Required API base URL for Responses (chat) or audio/transcriptions (STT). */
+  /** API base URL shared by the provider's chat, audio and image endpoints. */
   baseUrl: string;
   /** Timeout for this provider's model requests and tool cycles; defaults to 300000 ms. */
   timeoutMs?: number;

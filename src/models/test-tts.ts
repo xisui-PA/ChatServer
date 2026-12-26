@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_MODEL_TIMEOUT_MS, MAX_TTS_INPUT_CHARS } from '../limit';
 import { CliError, hasFlag, optionalValue } from './cli-support';
-import { loadTestModel, parseCommandOptions } from './command-support';
+import { checkOutput, loadTestModel, parseCommandOptions } from './command-support';
 import { createSpeech } from './speech-client';
 import { padVoiceAudio } from './voice-synthesizer';
 import { withModelRetries } from './retry';
@@ -53,26 +53,6 @@ function speechOptions(encoded?: string): Record<string, unknown> {
     }
   }
   return value as Record<string, unknown>;
-}
-
-/** Catches invalid destinations before synthesis; exclusive writes also guard creation races. */
-async function checkOutput(output: string, force: boolean): Promise<void> {
-  if (!(await fs.stat(path.dirname(output))).isDirectory()) {
-    throw new CliError('The output directory must already exist.');
-  }
-  try {
-    const stat = await fs.lstat(output);
-    if (!stat.isFile()) {
-      throw new CliError('The output path must be a regular file.');
-    }
-    if (!force) {
-      throw new CliError(`Output file already exists: ${output}. Use --force to overwrite it.`);
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw error;
-    }
-  }
 }
 
 /** Exercises real speech synthesis and the same padding used for WeChat voice replies. */

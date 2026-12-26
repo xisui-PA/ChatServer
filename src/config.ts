@@ -8,9 +8,9 @@ import { parseModelReference } from './models/reference';
 import { parseLocalTools } from './tools/registry';
 import { ApiToolDefinition, ApiToolSpec, LocalToolSpec } from './tools/interface';
 import { parseApiTools } from './tools/api';
-import { parseImageDimension } from './models/image-generation';
+import { parseImageDimension, parseMaxImageEditRefs } from './models/image-generation';
 import { parseImageGenLimits } from './models/image-generation-quota';
-import { isBoolean, isNumber, isRecord, isString } from './type-guards';
+import { isNumber, isRecord, isString } from './type-guards';
 
 /** Configuration for a registered messager implementation. */
 export interface ModelReplierSpec {
@@ -33,8 +33,6 @@ export interface MessagerSpec {
   localTools?: readonly LocalToolSpec[];
   /** Hosted type strings or definition objects; omitted or [] disables hosted tools. */
   apiTools?: readonly ApiToolSpec[];
-  /** Enable provider-hosted image generation; omitted detects image_generation in apiTools. */
-  imageGeneration?: boolean;
   /** Maximum generated image width in pixels. Defaults to the token usage mode’s image size. */
   imageWidthLimit?: number;
   /** Maximum generated image height in pixels. Defaults to the token usage mode’s image size. */
@@ -75,6 +73,14 @@ export interface TtsSpec {
   options?: Readonly<Record<string, unknown>>;
 }
 
+/** Dedicated Images API model for the local image_generation tool. */
+export interface ImageGenSpec {
+  type: 'model';
+  model: string;
+  /** Maximum input images per edit. Zero disables editing, omission leaves it unlimited. */
+  maxEditRefs?: number;
+}
+
 /**
  * One chat pipeline: a messager plus the filters applied to inbound messages.
  */
@@ -85,6 +91,8 @@ export interface ChatDefinition {
   stt?: SttSpec;
   /** Optional speech synthesis, used only for explicitly requested voice replies. */
   tts?: TtsSpec;
+  /** Optional dedicated image model, independent of the chat provider. */
+  imageGen?: ImageGenSpec;
   /** Filters deciding whether a message should be replied to. */
   filters: readonly FilterSpec[];
 }
@@ -258,8 +266,14 @@ function parseMessagerSpec(value: unknown, where: string, limits: ContextLimits)
   if (Object.hasOwn(value, 'tools')) {
     throw new ConfigError(`${where}.tools has been replaced by localTools; rename it and use apiTools for provider-hosted tools.`);
   }
+  if (Object.hasOwn(value, 'imageGeneration')) {
+    throw new ConfigError(`${where}.imageGeneration has been removed. Use "image_generation" in apiTools for hosted generation or a chat-level imageGen object for local generation. To disable both, set the daily or weekly image limit to 0.`);
+  }
+  if (Object.hasOwn(value, 'imageGenModel') || Object.hasOwn(value, 'maxImageEditRefs')) {
+    throw new ConfigError(`Move ${where}.imageGenModel and maxImageEditRefs into a chat-level imageGen object with type "model", model and optional maxEditRefs. For hosted generation, remove these fields.`);
+  }
   warnUnknownKeys(value, ['name', 'replier', 'persona', 'memoryTokenLimit', 'mainAccount', 'localTools', 'apiTools',
-    'imageGeneration', 'imageWidthLimit', 'imageHeightLimit', 'dailyImageGenLimit', 'weeklyImageGenLimit', 'options'], where);
+    'imageWidthLimit', 'imageHeightLimit', 'dailyImageGenLimit', 'weeklyImageGenLimit', 'options'], where);
   if (!isString(value.name) || !value.name.trim()) {
     throw new ConfigError(`${where}: "name" must be a non-empty registered messager name.`);
   }
@@ -279,9 +293,6 @@ function parseMessagerSpec(value: unknown, where: string, limits: ContextLimits)
     throw new ConfigError(`${where}.mainAccount must be a non-empty sender ID.`);
   }
   const mainAccount = (value.mainAccount as string | undefined)?.trim();
-  if (value.imageGeneration !== undefined && !isBoolean(value.imageGeneration)) {
-    throw new ConfigError(`${where}.imageGeneration must be a boolean.`);
-  }
   const defaultSize = DEFAULT_IMAGE_SIZE[limits.mode];
   const imageWidthLimit = imageDimensionLimit(value.imageWidthLimit, defaultSize.width, `${where}.imageWidthLimit`);
   const imageHeightLimit = imageDimensionLimit(value.imageHeightLimit, defaultSize.height, `${where}.imageHeightLimit`);
@@ -318,7 +329,7 @@ function parseMessagerSpec(value: unknown, where: string, limits: ContextLimits)
   }
   return { name, replier: parseReplier(value.replier, `${where}.replier`), persona,
     memoryTokenLimit: memoryTokenLimit as number | undefined, mainAccount, options, localTools, apiTools,
-    imageGeneration: value.imageGeneration as boolean | undefined, imageWidthLimit, imageHeightLimit, ...imageGenLimits };
+    imageWidthLimit, imageHeightLimit, ...imageGenLimits };
 }
 
 /** Parses a filter specification and validates its registered name. */
@@ -379,6 +390,20 @@ function parseTtsSpec(value: unknown, where: string): TtsSpec {
   return { type: 'model', model, options };
 }
 
+/** Validate the dedicated image model separately from shared messager limits. */
+function parseImageGenSpec(value: unknown, where: string): ImageGenSpec {
+  if (!isRecord(value) || value.type !== 'model') {
+    throw new ConfigError(`${where} must be an object with type "model".`);
+  }
+  warnUnknownKeys(value, ['type', 'model', 'maxEditRefs'], where);
+  const model = modelReference(value.model, `${where}.model`);
+  try {
+    return { type: 'model', model, maxEditRefs: parseMaxImageEditRefs(value.maxEditRefs) };
+  } catch (error) {
+    throw new ConfigError(`${where}.${(error as Error).message}`);
+  }
+}
+
 /**
  * Validates one entry of the `chats` array.
  */
@@ -389,7 +414,7 @@ function parseChat(value: unknown, index: number, limits: ContextLimits): ChatDe
     throw new ConfigError(`${where} must be an object.`);
   }
 
-  warnUnknownKeys(value, ['messager', 'filters', 'stt', 'tts'], where);
+  warnUnknownKeys(value, ['messager', 'filters', 'stt', 'tts', 'imageGen'], where);
 
   const messager = parseMessagerSpec(value.messager, `${where}.messager`, limits);
 
@@ -404,7 +429,11 @@ function parseChat(value: unknown, index: number, limits: ContextLimits): ChatDe
 
   const stt = value.stt === undefined ? undefined : parseSttSpec(value.stt, `${where}.stt`);
   const tts = value.tts === undefined ? undefined : parseTtsSpec(value.tts, `${where}.tts`);
-  return { messager, filters, stt, tts };
+  const imageGen = value.imageGen === undefined ? undefined : parseImageGenSpec(value.imageGen, `${where}.imageGen`);
+  if (!imageGen && messager.localTools?.includes('image_generation')) {
+    throw new ConfigError(`${where}.imageGen is required for the local image_generation tool.`);
+  }
+  return { messager, filters, stt, tts, imageGen };
 }
 
 /**

@@ -1,9 +1,15 @@
 import type { CachedImage } from '../conversations/image-store';
+import type { ImageFile } from '../messagers/interface';
 import { isRecord, isString } from '../type-guards';
 
 /** Native image attachments are kept separate from JSON tool output. */
 export class ToolImageResult {
   public constructor(public readonly images: readonly CachedImage[], public readonly data?: unknown) {}
+}
+
+/** An outgoing attachment for delivery, never serialized into function output. */
+export class GeneratedImageResult {
+  public constructor(public readonly image: ImageFile) {}
 }
 
 /** A function declaration sent to a model through the Responses API. */

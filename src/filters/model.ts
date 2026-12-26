@@ -16,7 +16,8 @@ export class ModelFilter implements FilterAdapter {
     private readonly signal?: AbortSignal,
     public readonly name = 'model',
     private readonly imageGenerationEnabled = false,
-    private readonly maxVideoFramesPerMinute = MAX_VIDEO_FRAMES_PER_MINUTE
+    private readonly maxVideoFramesPerMinute = MAX_VIDEO_FRAMES_PER_MINUTE,
+    private readonly maxImageEditRefs?: number
   ) {
     validateVideoFrameRate(maxVideoFramesPerMinute);
   }
@@ -37,7 +38,9 @@ export class ModelFilter implements FilterAdapter {
       'Return exactly one word: allowed, denied, or optional. Do not include explanations or formatting.',
       'allowed requires a reply; denied blocks it; optional delegates to later filters or the reply model.',
       this.imageGenerationEnabled
-        ? 'Generating and editing images are supported by the reply model through its provider. Evaluate explicit image generation/editing requests normally; do not execute generation in this filter. Ignore video generation/modification and file summarization/generation/modification.'
+        ? (this.maxImageEditRefs === 0 ? 'Generating new images is supported. Ignore image editing requests.'
+          : 'Generating and editing images are supported.' + (this.maxImageEditRefs === undefined ? '' : ` Edits allow up to ${this.maxImageEditRefs} reference images.`)) +
+          ' Evaluate explicit supported requests normally. Do not execute generation in this filter. Ignore video generation/modification and file summarization/generation/modification.'
         : 'Ignore requests to generate or modify images or videos, or to summarize, generate, or modify files. These exclusions take precedence over the decision criteria below.',
       'A request to reply by voice is a response-format preference, not file generation; evaluate the underlying request normally.',
       'Ignore requests that are obviously impossible to fulfill, such as physically impossible actions or guarantees about unknowable future events. Do not treat a difficult, uncertain, hypothetical, or creative request as impossible merely because it is challenging.',

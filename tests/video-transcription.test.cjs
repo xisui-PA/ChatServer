@@ -13,7 +13,7 @@ const { transcriptPage } = require('../src/models/video-transcript');
 const { createTranscriptionResult, createTranscription } = require('../src/models/transcriptions-client');
 const { ReadVideoTool } = require('../src/tools/read-video');
 const { ToolRunner } = require('../src/tools/runner');
-const { createConversationInput } = require('../src/models/conversation-input');
+const { createConversationInput, withImageEditAccess } = require('../src/models/conversation-input');
 const { ConversationImageStore } = require('../src/conversations/image-store');
 const { ConversationVideoStore } = require('../src/conversations/video-store');
 const { countTokens } = require('../src/models/tokens');
@@ -201,6 +201,29 @@ test('direct mode includes source-bound transcript text and frames before filter
   } };
   await new ModelReplier(replier, []).replyTo(message, 'optional');
   assert.equal(transcriptions, 1);
+  await cleaned(runs);
+});
+
+test('edit-only access reuses filter video downloads and transcripts while caching frames for edits', async t => {
+  const runs = media(t, { duration: 1 });
+  const { imageAccess } = await retained(t);
+  const transcribe = t.mock.fn(async () => 'quoted speech');
+  const service = new VideoTranscriber({ transcribe }, 'speech/model');
+  const load = t.mock.fn(async () => ({ status: 'ready', video }));
+  const message = incoming(service, { video: { id: 'video:original', load } });
+  const filter = new ModelFilter({ generate: async () => 'allowed' });
+  assert.equal(await filter.shouldReply(message), 'allowed');
+  assert.equal(transcribe.mock.callCount(), 1);
+  assert.deepEqual(await imageAccess.list(), []);
+
+  const replyMessage = withImageEditAccess(message, imageAccess);
+  const input = await createConversationInput(replyMessage);
+  const clip = JSON.parse(input[0].content[0].text).messages[0].video;
+  assert.equal(clip.transcript.segments[0].text, 'quoted speech');
+  assert.equal(load.mock.callCount(), 1);
+  assert.equal(transcribe.mock.callCount(), 1);
+  assert.equal(message.imageAccess, undefined);
+  assert.equal((await imageAccess.get(clip.frames[0].id)).videoId, message.video.id);
   await cleaned(runs);
 });
 

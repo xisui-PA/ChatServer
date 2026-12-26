@@ -1,10 +1,12 @@
 import { MAX_TOOL_ARGUMENT_CHARS, MAX_TOOL_OUTPUT_CHARS } from '../limit';
-import { Tool, ToolExecutionContext, ToolImageResult } from './interface';
+import { GeneratedImageResult, Tool, ToolExecutionContext, ToolImageResult } from './interface';
+import { ImageFile } from '../messagers/interface';
 import { CachedImage } from '../conversations/image-store';
 
 interface ToolExecutionResult {
   output: string;
   images: readonly CachedImage[];
+  generatedImage?: ImageFile;
 }
 
 /** Executes only the functions explicitly supplied to this replier. */
@@ -33,6 +35,9 @@ export class ToolRunner {
       }
       const args: unknown = JSON.parse(encodedArgs);
       const result = await tool.execute(args, signal, context);
+      if (result instanceof GeneratedImageResult) {
+        return { output: JSON.stringify({ ok: true, result: 'Image generated for delivery.' }), images: [], generatedImage: result.image };
+      }
       signal?.throwIfAborted();
       const images = result instanceof ToolImageResult ? result.images : [];
       const output = JSON.stringify({ ok: true, result: result instanceof ToolImageResult && result.data !== undefined ? result.data : result instanceof ToolImageResult

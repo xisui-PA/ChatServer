@@ -1,0 +1,83 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { DEFAULT_MODEL_TIMEOUT_MS } from '../limit';
+import { ImageFile } from '../messagers/interface';
+import { CliError, hasFlag, optionalValue } from './cli-support';
+import { checkOutput, loadTestModel, parseCommandOptions } from './command-support';
+import { createImage } from './images-client';
+
+const DEFAULT_PROMPT = 'A red ceramic teapot on a wooden table, against a plain white background.';
+const DEFAULT_EDIT = 'Change the teapot to cobalt blue. Keep the shape, lighting, and background unchanged.';
+
+function imageTestHelp(edit: boolean): string {
+  return `Usage: chatserver-models test-image-${edit ? 'edit' : 'gen'} --provider <name> --name <name> [options]
+
+${edit ? 'Generate a source image, then upload it to images/edits. Both calls may be billed.\nThe source is saved beside the output with -source before the extension.'
+    : 'Generate one local test image through images/generations.'}
+No chat message is sent. These requests do not use a messager quota.
+
+Options:
+  --provider <name>    Provider name from models.json (required)
+  --name <name>        Model CLI alias from models.json (required)
+  --prompt <text>      Generation prompt (default: "${DEFAULT_PROMPT}")
+${edit ? `  --edit-prompt <text> Edit instructions (default: "${DEFAULT_EDIT}")\n` : ''}  --output <path>      PNG or JPEG file (default: image-${edit ? 'edit' : 'gen'}-test.png)
+  --force              Overwrite existing output files
+  --timeout <ms>       Per-request timeout (default: provider setting or ${DEFAULT_MODEL_TIMEOUT_MS})
+  --config_dir <dir>   Config folder
+  -h, --help           Show this help
+`;
+}
+
+async function testImage(argv: string[], edit: boolean): Promise<void> {
+  const cli = parseCommandOptions(argv, {
+    valueFlags: { '--provider': 'provider', '--name': 'name', '--prompt': 'prompt', '--output': 'output',
+      '--timeout': 'timeout', ...(edit ? { '--edit-prompt': 'editPrompt' } : {}) },
+    booleanFlags: { '--force': 'force' }
+  });
+  if (hasFlag(cli, 'help')) {
+    console.log(imageTestHelp(edit));
+    return;
+  }
+  const prompt = optionalValue(cli, 'prompt') ?? DEFAULT_PROMPT;
+  const editPrompt = optionalValue(cli, 'editPrompt') ?? DEFAULT_EDIT;
+  if (cli.positionals.length || !prompt.trim() || !editPrompt.trim()) {
+    throw new CliError('Supply nonempty prompts using the named prompt options.');
+  }
+  const output = path.resolve(optionalValue(cli, 'output') ?? (edit ? 'image-edit-test.png' : 'image-gen-test.png'));
+  const ext = path.extname(output);
+  if (!/^\.(png|jpe?g)$/i.test(ext)) {
+    throw new CliError('--output must end in .png, .jpg or .jpeg.');
+  }
+  const format = ext.toLowerCase() === '.png' ? 'png' : 'jpeg';
+  const source = edit ? `${output.slice(0, -ext.length)}-source${ext}` : output;
+  const force = hasFlag(cli, 'force');
+  await checkOutput(output, force);
+  if (edit) {
+    await checkOutput(source, force);
+  }
+  const { provider, model, apiKey, timeoutMs } = await loadTestModel(cli);
+  const request = async (file: string, prompt: string, references: ImageFile[]): Promise<ImageFile> => {
+    console.error(`Testing image ${references.length ? 'editing' : 'generation'} with ${model.name} (${model.id}) via ${provider.provider}...`);
+    const image = await createImage({ baseUrl: provider.baseUrl, model: model.id, apiKey, timeoutMs,
+      prompt, references, format, sizeLimit: '16384x16384' });
+    if (image.mimeType !== `image/${format}`) {
+      throw new CliError(`Provider returned ${image.mimeType} for a requested ${format} file.`);
+    }
+    await fs.writeFile(file, image.data, { flag: force ? 'w' : 'wx', mode: 0o600 });
+    console.log(`Saved image to ${file} (${image.data.byteLength} bytes).`);
+    return image;
+  };
+
+  const generated = await request(source, prompt, []);
+  if (edit) {
+    await request(output, editPrompt, [generated]);
+  }
+}
+
+export function runTestImageGen(argv: string[]): Promise<void> {
+  return testImage(argv, false);
+}
+
+export function runTestImageEdit(argv: string[]): Promise<void> {
+  return testImage(argv, true);
+}

@@ -24,6 +24,8 @@
     "model:test": "node --enable-source-maps dist/models/chatserver-models.js test",
     "model:test-stt": "node --enable-source-maps dist/models/chatserver-models.js test-stt",
     "model:test-tts": "node --enable-source-maps dist/models/chatserver-models.js test-tts",
+    "model:test-image-gen": "node --enable-source-maps dist/models/chatserver-models.js test-image-gen",
+    "model:test-image-edit": "node --enable-source-maps dist/models/chatserver-models.js test-image-edit",
     "model:list": "node --enable-source-maps dist/models/chatserver-models.js list",
     "model:update": "node --enable-source-maps dist/models/chatserver-models.js update",
     "model:remove": "node --enable-source-maps dist/models/chatserver-models.js remove",
@@ -63,7 +65,7 @@
     "webpack-cli": "^7.2.3"
   },
   "dependencies": {
-    "htmlparser2": "^10.1.0",
+    "htmlparser2": "^12.0.0",
     "js-tiktoken": "^1.0.21"
   }
 }
