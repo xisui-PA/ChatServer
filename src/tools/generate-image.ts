@@ -2,7 +2,7 @@ import { MAX_MEMORY_ID_CHARS, MAX_TOOL_ARGUMENT_CHARS } from '../limit';
 import { ImageFile, IncomingMessage } from '../messagers/interface';
 import { decodeImage } from '../messagers/images';
 import { readConversationImage } from '../models/conversation-input';
-import { ImageGenerationPolicy } from '../models/image-generation';
+import { ImageGenerationPolicy, randomImageSeed } from '../models/image-generation';
 import { ImageModel } from '../models/images-client';
 import { ResponsesApiError } from '../models/responses-client';
 import { GeneratedImageResult, stringArgument, Tool, toolArguments, ToolDefinition, ToolExecutionContext } from './interface';
@@ -99,6 +99,7 @@ export class GenerateImageTool implements Tool {
       log?.step('provider');
       const image = await this.model.generateImage({
         prompt, references, sizeLimit: this.policy.size, format: this.policy.preferredFormat,
+        seed: this.policy.randomSeed ? randomImageSeed() : undefined,
         imageConversionCmd: this.policy.imageConversionCmd, log
       }, signal);
       await reservation.finish(1);

@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import { crc32, inflateSync } from 'node:zlib';
 import type { ImageGenSpec } from '../config';
 import { DEFAULT_TOKEN_USAGE_MODE, TokenUsageMode } from '../context-limits';
@@ -37,6 +38,11 @@ export function parseMaxImageEditRefs(value: unknown): number | undefined {
     throw new Error('maxEditRefs must be a nonnegative safe integer.');
   }
   return value;
+}
+
+/** Draw a fresh unsigned 32-bit seed per request, including each edit. */
+export function randomImageSeed(): number {
+  return randomInt(2 ** 32);
 }
 
 /** Validate the request preference independently of the returned image format. */
@@ -89,10 +95,11 @@ export class ImageCallLog {
     this.operation = `${count ? 'edit' : 'generate'} refs=${count}`;
   }
 
-  public request(timeoutMs: number, limit: string): void {
+  public request(timeoutMs: number, limit: string, seed?: number): void {
     this.stage = 'network';
     this.started = performance.now();
-    this.write(`call=${this.call} operation=${this.operation} request=started timeoutMs=${timeoutMs} limit=${limit}`);
+    this.write(`call=${this.call} operation=${this.operation} request=started timeoutMs=${timeoutMs} limit=${limit}` +
+      (seed === undefined ? '' : ` seed=${seed}`));
   }
 
   public finish(failed: boolean, error?: unknown): void {
@@ -139,6 +146,7 @@ export class ImageGenerationPolicy {
   public readonly model?: string;
   public readonly maxEditRefs?: number;
   public readonly preferredFormat?: ImageGenSpec['preferredFormat'];
+  public readonly randomSeed: boolean;
   public readonly imageConversionCmd?: string;
   /** Maximum width and height for the prompt and returned image validation. */
   public readonly size: string;
@@ -158,6 +166,7 @@ export class ImageGenerationPolicy {
     this.model = settings.imageGen?.model;
     this.maxEditRefs = parseMaxImageEditRefs(settings.imageGen?.maxEditRefs);
     this.preferredFormat = parsePreferredImageFormat(settings.imageGen?.preferredFormat);
+    this.randomSeed = settings.imageGen?.randomSeed === true;
     this.imageConversionCmd = parseImageConversionCmd(settings.imageGen?.imageConversionCmd);
     this.quota = new ImageGenerationQuota(settings.dailyImageGenLimit, settings.weeklyImageGenLimit, usageFile);
     this.enabled = supportsImageGeneration(settings, apiTools);

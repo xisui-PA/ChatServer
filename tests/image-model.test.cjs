@@ -74,7 +74,7 @@ test('image model configuration validates model references, tool selection and e
   assert.equal((await load(undefined, { apiTools: ['image_generation'] })).imageGen, undefined);
   for (const maxEditRefs of [0, 1, 20]) {
     const config = await load({ ...imageGen, maxEditRefs }, fields);
-    assert.deepEqual(config.imageGen, { ...imageGen, maxEditRefs, preferredFormat: undefined, imageConversionCmd: undefined });
+    assert.deepEqual(config.imageGen, { ...imageGen, maxEditRefs, randomSeed: false, preferredFormat: undefined, imageConversionCmd: undefined });
     assert.deepEqual(config.messager.localTools, ['image_generation']);
   }
   for (const maxEditRefs of [-1, 0.5, '1', null, false, 2 ** 53]) {
@@ -82,6 +82,12 @@ test('image model configuration validates model references, tool selection and e
   }
   for (const preferredFormat of ['png', 'jpeg']) {
     assert.equal((await load({ ...imageGen, preferredFormat })).imageGen.preferredFormat, preferredFormat);
+  }
+  for (const randomSeed of [true, false]) {
+    assert.equal((await load({ ...imageGen, randomSeed })).imageGen.randomSeed, randomSeed);
+  }
+  for (const randomSeed of ['true', null, 1]) {
+    await assert.rejects(load({ ...imageGen, randomSeed }), /imageGen\.randomSeed/);
   }
   for (const preferredFormat of ['jpg', 'PNG', 'webp', '', null, false, 0]) {
     await assert.rejects(load({ ...imageGen, preferredFormat }), /imageGen\.preferredFormat/);
@@ -129,6 +135,26 @@ test('the local image tool sends the configured format preference for both gener
     assert.equal(generation.output_compression, preferredFormat === 'jpeg' ? 90 : undefined);
     assert.equal(edit.get('output_compression'), preferredFormat === 'jpeg' ? '90' : null);
   }
+});
+
+test('dedicated models only send a fresh seed per request when enabled', async t => {
+  const { dir } = await fixture(t);
+  const model = (await ModelRegistry.load(dir, [imageGen.model])).getImageModel(imageGen.model);
+  const source = { imageAccess: { get: async () => ({ dataUrl: 'data:image/png;base64,' + png }) } };
+  const seeds = [];
+  let nextSeed = 0;
+  t.mock.method(require('node:crypto'), 'randomInt', () => nextSeed++);
+  t.mock.method(globalThis, 'fetch', async (_, { body }) => {
+    seeds.push(typeof body === 'string' ? JSON.parse(body).seed : body.get('seed'));
+    return imageResponse();
+  });
+  for (const randomSeed of [undefined, false, true]) {
+    const tool = new GenerateImageTool(model, new ImageGenerationPolicy({ imageGen: { ...imageGen, randomSeed } }));
+    for (const imageIds of [[], ['source'], []]) {
+      await tool.forMessage(source).execute({ prompt: 'Paint', imageIds });
+    }
+  }
+  assert.deepEqual(seeds, [undefined, null, undefined, undefined, null, undefined, 0, '1', 2]);
 });
 
 test('local image generation uses the separate provider once, caches before retry and delivers one image', async t => {
@@ -441,6 +467,34 @@ test('a rejected Images request refunds quota while an ambiguous failure keeps i
   await assert.rejects(retry.execute(args), /already made/);
   await assert.rejects(tool.forMessage(message).execute(args), /quota/);
   assert.equal(fetch.mock.callCount(), 2);
+});
+
+test('image CLI validates both seeds up front, logs them and lets fixed seeds override random draws per stage', async t => {
+  const { dir, args } = await fixture(t);
+  const flags = [...args, '--output', path.join(dir, 'seed.png'), '--force'];
+  const seeds = [];
+  const logs = [];
+  t.mock.method(console, 'error', line => logs.push(line));
+  let nextSeed = 100;
+  t.mock.method(require('node:crypto'), 'randomInt', () => nextSeed++);
+  t.mock.method(globalThis, 'fetch', async (_, { body }) => {
+    seeds.push(typeof body === 'string' ? JSON.parse(body).seed : body.get('seed'));
+    return imageResponse();
+  });
+  for (const value of ['-1', '1.5', 'NaN', '', '9007199254740992']) {
+    await assert.rejects(runTestImageEdit([...flags, '--edit-seed', value]), /--edit-seed/);
+    await assert.rejects(runTestImageGen([...flags, '--seed', value]), /--seed/);
+  }
+  await assert.rejects(runTestImageGen([...flags, '--edit-seed', '1']), /Unknown option/);
+  assert.deepEqual(seeds, []);
+  await runTestImageGen([...flags, '--seed', '0']);
+  await runTestImageEdit([...flags, '--seed', '42', '--edit-seed', '0']);
+  await runTestImageEdit([...flags, '--random-seed']);
+  await runTestImageEdit([...flags, '--seed', '42', '--random-seed']);
+  await runTestImageEdit([...flags, '--edit-seed', '8', '--random-seed']);
+  await runTestImageEdit([...flags, '--seed', '9']);
+  assert.deepEqual(seeds, [0, 42, '0', 100, '101', 42, '102', 103, '8', 9, null]);
+  assert.match(logs.join('\n'), /editing .*seed=102/);
 });
 
 test('image CLI uses the configured alias, generates first, and edits the saved bytes', async t => {

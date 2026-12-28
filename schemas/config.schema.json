@@ -160,6 +160,11 @@
           "enum": ["png", "jpeg"],
           "description": "Preferred output for generation and edits. JPEG requests use compression 90. Omit to use the provider default. Both PNG and JPEG results are accepted."
         },
+        "randomSeed": {
+          "type": "boolean",
+          "default": false,
+          "description": "Send an independent random seed for each generation and edit. Leave disabled to omit seed on providers that do not support it."
+        },
         "imageConversionCmd": {
           "type": "string",
           "pattern": "^(?=[\\s\\S]*\\{input\\})(?=[\\s\\S]*\\{output\\})[\\s\\S]+$",

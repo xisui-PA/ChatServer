@@ -13,6 +13,7 @@ export interface ImageInput {
   sizeLimit: string;
   /** Optional request preference. Always validate the actual returned bytes. */
   format?: 'png' | 'jpeg';
+  seed?: number;
   imageConversionCmd?: string;
 }
 
@@ -91,6 +92,7 @@ export async function createImage(request: ImageRequest): Promise<ImageFile> {
   const url = `${request.baseUrl.replace(/\/+$/, '')}/${endpoint}`;
   const fields = {
     model: request.model, prompt: request.prompt, n: 1, size: request.size ?? 'auto',
+    ...(request.seed === undefined ? {} : { seed: request.seed }),
     ...(request.format === undefined ? {} : { output_format: request.format }),
     ...(request.format === 'jpeg' ? { output_compression: 90 } : {})
   };
@@ -114,7 +116,7 @@ export async function createImage(request: ImageRequest): Promise<ImageFile> {
   const signal = request.signal ? AbortSignal.any([request.signal, deadline]) : deadline;
   const log = request.log;
   let result: string;
-  log?.request(timeoutMs, request.sizeLimit);
+  log?.request(timeoutMs, request.sizeLimit, request.seed);
   try {
     const response = await fetch(url, { method: 'POST', headers, body, signal, redirect: 'error', dispatcher: request.dispatcher });
     if (log) {

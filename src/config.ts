@@ -10,7 +10,7 @@ import { ApiToolDefinition, ApiToolSpec, LocalToolSpec } from './tools/interface
 import { parseApiTools } from './tools/api';
 import { parseImageConversionCmd, parseImageDimension, parseMaxImageEditRefs, parsePreferredImageFormat } from './models/image-generation';
 import { parseImageGenLimits } from './models/image-generation-quota';
-import { isNumber, isRecord, isString } from './type-guards';
+import { isBoolean, isNumber, isRecord, isString } from './type-guards';
 
 /** Configuration for a registered messager implementation. */
 export interface ModelReplierSpec {
@@ -81,6 +81,8 @@ export interface ImageGenSpec {
   maxEditRefs?: number;
   /** Output preference for generation and edits. Omit to use the provider default. */
   preferredFormat?: 'png' | 'jpeg';
+  /** Send a fresh seed for each generation or edit when the provider supports it. */
+  randomSeed?: boolean;
   /** Trusted shell command applied to every generated or edited image. */
   imageConversionCmd?: string;
 }
@@ -399,11 +401,15 @@ function parseImageGenSpec(value: unknown, where: string): ImageGenSpec {
   if (!isRecord(value) || value.type !== 'model') {
     throw new ConfigError(`${where} must be an object with type "model".`);
   }
-  warnUnknownKeys(value, ['type', 'model', 'maxEditRefs', 'preferredFormat', 'imageConversionCmd'], where);
+  warnUnknownKeys(value, ['type', 'model', 'maxEditRefs', 'preferredFormat', 'randomSeed', 'imageConversionCmd'], where);
   const model = modelReference(value.model, `${where}.model`);
+  if (value.randomSeed !== undefined && !isBoolean(value.randomSeed)) {
+    throw new ConfigError(`${where}.randomSeed must be a boolean.`);
+  }
   try {
     return {
       type: 'model', model,
+      randomSeed: value.randomSeed ?? false,
       maxEditRefs: parseMaxImageEditRefs(value.maxEditRefs),
       preferredFormat: parsePreferredImageFormat(value.preferredFormat),
       imageConversionCmd: parseImageConversionCmd(value.imageConversionCmd)

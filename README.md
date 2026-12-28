@@ -265,6 +265,7 @@ Each `chats` entry has a `messager` and optional `filters`:
 | `imageGen` | Optional dedicated model for the local `image_generation` tool. Requires `type: "model"` and a `model` reference from `models.json`. Takes precedence over hosted generation. |
 | `imageGen.maxEditRefs` | Maximum number of reference images per local edit, including the image being edited. Set to `0` for generation only. Omit for no application limit. |
 | `imageGen.preferredFormat` | Optional `"png"` or `"jpeg"` preference for dedicated generation and editing. Omit to use the provider's default. |
+| `imageGen.randomSeed` | Set to `true` to send an independent random seed for each generation and edit. Defaults to `false`, which omits `seed`. |
 | `imageGen.imageConversionCmd` | Optional local command that converts every result from the dedicated model before caching or delivery. Requires `{input}` and `{output}`. |
 
 The former `messager.tools` field has been replaced by `messager.localTools`;
@@ -408,6 +409,12 @@ and editing. With `"jpeg"`, ChatServer requests JPEG with `output_compression`
 set to 90. With `"png"`, it requests PNG and omits compression. If you omit
 the setting, ChatServer leaves both `output_format` and `output_compression`
 out of the request.
+
+For dedicated providers that accept `seed`, such as mlx-serve, set
+`"randomSeed": true` inside `imageGen` to vary results for the same prompt.
+ChatServer draws a fresh unsigned 32-bit integer for each request and logs
+the value on the `request=started` line. Leave this setting disabled for
+providers that reject the field.
 
 Hosted generation still prefers JPEG with compression 90. An explicit PNG
 format or transparent background in the hosted tool requests PNG instead.
@@ -720,6 +727,13 @@ tester uses the same size for generation and editing. Both commands reject
 results that exceed either requested dimension and enforce the same 5 MiB
 per-image limit as chat.
 
+The testers omit seeds by default. Pass `--random-seed` to draw a fresh seed
+per request, `--seed` to fix the generation seed, or `--edit-seed` to fix the
+edit seed. Fixed values must be nonnegative safe integers and override
+`--random-seed` for their own stage only. Each request prints its seed when
+one is sent. For example, use `--seed 42 --random-seed` to hold the source
+seed constant while varying the edit. Use `--seed 42 --edit-seed 7` to fix both.
+
 Both prompts are optional. The edit example saves `edited-source.png` before
 uploading it and writes the result to `edited.png`. With no `--output`, the
 commands use `image-gen-test.png` and `image-edit-test.png` respectively.
@@ -731,8 +745,11 @@ converts the edit before saving. The same conversion and size checks apply as
 in chat. For example, run this in Windows Command Prompt with your provider name.
 
 ```bat
-npm run model:test-image-edit -- --provider art --name MiniMax-H3-Image --width 2560 --length 1440 --output edited.jpg --image-conversion-cmd "powershell.exe -NoProfile -NonInteractive -Command $ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Drawing; $img=[System.Drawing.Image]::FromFile('{input}'); try { $img.Save('{output}', [System.Drawing.Imaging.ImageFormat]::Jpeg) } finally { $img.Dispose() }"
+npm run model:test-image-edit -- --provider art --name MiniMax-H3-Image --width 2560 --length 1440 --seed 42 --random-seed --output edited.jpg --image-conversion-cmd "powershell.exe -NoProfile -NonInteractive -Command $ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Drawing; $img=[System.Drawing.Image]::FromFile('{input}'); try { $img.Save('{output}', [System.Drawing.Imaging.ImageFormat]::Jpeg) } finally { $img.Dispose() }"
 ```
+
+In Windows PowerShell, replace `npm run` with `npm.cmd --% run` in that
+one-line example to keep the converter variables intact.
 
 Both commands accept PNG and JPEG and print
 the saved paths. If the returned format differs, the tester adjusts the
