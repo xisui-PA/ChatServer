@@ -1,7 +1,8 @@
-import { MAX_ENCODED_IMAGE_BYTES, MEDIA_RESPONSE_OVERHEAD_BYTES } from '../limit';
+import { MAX_ENCODED_IMAGE_BYTES, MAX_ENCODED_MEDIA_BYTES, MAX_IMAGE_BYTES, MAX_MEDIA_BYTES, MEDIA_RESPONSE_OVERHEAD_BYTES } from '../limit';
 import { ImageFile } from '../messagers/interface';
 import { isRecord, isString } from '../type-guards';
-import { decodeGeneratedImage, ImageCallLog } from './image-generation';
+import { decodeGeneratedImage, ImageCallLog, parseImageConversionCmd } from './image-generation';
+import { convertMediaFile } from './media-conversion';
 import type { ModelEndpoint } from './model-http';
 import { ResponsesApiError, resolveModelTimeoutMs } from './responses-client';
 
@@ -12,6 +13,7 @@ export interface ImageInput {
   sizeLimit: string;
   /** Optional request preference. Always validate the actual returned bytes. */
   format?: 'png' | 'jpeg';
+  imageConversionCmd?: string;
 }
 
 export interface ImageModel {
@@ -25,11 +27,21 @@ interface ImageRequest extends ImageInput, ModelEndpoint {
 }
 
 /** Limit the JSON envelope before parsing possibly large base64 output. */
-async function readImageResult(response: Response): Promise<string> {
-  const limit = MAX_ENCODED_IMAGE_BYTES + MEDIA_RESPONSE_OVERHEAD_BYTES;
-  if (!response.body || Number(response.headers.get('content-length')) > limit) {
-    await response.body?.cancel();
-    throw new Error('Image response is missing or oversized.');
+async function readImageResult(response: Response, converting: boolean, log?: ImageCallLog): Promise<string> {
+  const limit = (converting ? MAX_ENCODED_MEDIA_BYTES : MAX_ENCODED_IMAGE_BYTES) + MEDIA_RESPONSE_OVERHEAD_BYTES;
+  const maxBytes = converting ? MAX_MEDIA_BYTES : MAX_IMAGE_BYTES;
+  const oversized = (length: string) => {
+    log?.step('response-size');
+    return new Error(`Image response ${length} exceeds the ${limit}-byte JSON limit for a ${maxBytes / 1024 / 1024} MiB image.`);
+  };
+  if (!response.body) {
+    log?.step('response-missing');
+    throw new Error(`Image response has no body (HTTP ${response.status}).`);
+  }
+  const length = Number(response.headers.get('content-length'));
+  if (length > limit) {
+    await response.body.cancel();
+    throw oversized(`Content-Length of ${length} bytes`);
   }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -43,12 +55,16 @@ async function readImageResult(response: Response): Promise<string> {
       total += chunk.value.byteLength;
       if (total > limit) {
         await reader.cancel();
-        throw new Error('Image response exceeds the size limit.');
+        throw oversized(`of at least ${total} bytes`);
       }
       chunks.push(chunk.value);
     }
   } finally {
     reader.releaseLock();
+  }
+  if (total === 0) {
+    log?.step('response-missing');
+    throw new Error(`Image response body is empty (HTTP ${response.status}).`);
   }
   let result: unknown;
   try {
@@ -69,6 +85,7 @@ export async function createImage(request: ImageRequest): Promise<ImageFile> {
   if (!request.prompt.trim()) {
     throw new Error('Image prompt must be nonempty.');
   }
+  const conversion = parseImageConversionCmd(request.imageConversionCmd);
   const editing = request.references.length > 0;
   const endpoint = editing ? 'images/edits' : 'images/generations';
   const url = `${request.baseUrl.replace(/\/+$/, '')}/${endpoint}`;
@@ -96,6 +113,7 @@ export async function createImage(request: ImageRequest): Promise<ImageFile> {
   const deadline = AbortSignal.timeout(timeoutMs);
   const signal = request.signal ? AbortSignal.any([request.signal, deadline]) : deadline;
   const log = request.log;
+  let result: string;
   log?.request(timeoutMs, request.sizeLimit);
   try {
     const response = await fetch(url, { method: 'POST', headers, body, signal, redirect: 'error', dispatcher: request.dispatcher });
@@ -108,9 +126,7 @@ export async function createImage(request: ImageRequest): Promise<ImageFile> {
       throw new ResponsesApiError(`Image request to ${endpoint} failed with HTTP ${response.status}.`, response.status);
     }
     log?.step('response');
-    const result = await readImageResult(response);
-    log?.step('image-validation');
-    return decodeGeneratedImage(result, request.sizeLimit, log);
+    result = await readImageResult(response, conversion !== undefined, log);
   } catch (error) {
     request.signal?.throwIfAborted();
     if (deadline.aborted) {
@@ -119,4 +135,14 @@ export async function createImage(request: ImageRequest): Promise<ImageFile> {
     }
     throw error;
   }
+  log?.step('image-validation');
+  const image = decodeGeneratedImage(result, request.sizeLimit, log, conversion ? MAX_MEDIA_BYTES : MAX_IMAGE_BYTES);
+  if (!conversion) {
+    return image;
+  }
+  log?.step('conversion');
+  const converted = await convertMediaFile('Image', image, conversion, request.signal);
+  request.signal?.throwIfAborted();
+  log?.step('converted-image-validation');
+  return decodeGeneratedImage(converted.toString('base64'), request.sizeLimit, log);
 }

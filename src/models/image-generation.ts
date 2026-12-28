@@ -47,6 +47,17 @@ export function parsePreferredImageFormat(value: unknown): ImageGenSpec['preferr
   return value;
 }
 
+/** Check conversion settings before issuing a billable request. */
+export function parseImageConversionCmd(value: unknown): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!isString(value) || !value.includes('{input}') || !value.includes('{output}')) {
+    throw new Error('imageConversionCmd must be a command containing {input} and {output}.');
+  }
+  return value.trim();
+}
+
 /** Chat image model and shared messager limits. */
 export interface ImageGenerationSettings {
   imageGen?: ImageGenSpec;
@@ -128,6 +139,7 @@ export class ImageGenerationPolicy {
   public readonly model?: string;
   public readonly maxEditRefs?: number;
   public readonly preferredFormat?: ImageGenSpec['preferredFormat'];
+  public readonly imageConversionCmd?: string;
   /** Maximum width and height for the prompt and returned image validation. */
   public readonly size: string;
   private readonly quota: ImageGenerationQuota;
@@ -146,6 +158,7 @@ export class ImageGenerationPolicy {
     this.model = settings.imageGen?.model;
     this.maxEditRefs = parseMaxImageEditRefs(settings.imageGen?.maxEditRefs);
     this.preferredFormat = parsePreferredImageFormat(settings.imageGen?.preferredFormat);
+    this.imageConversionCmd = parseImageConversionCmd(settings.imageGen?.imageConversionCmd);
     this.quota = new ImageGenerationQuota(settings.dailyImageGenLimit, settings.weeklyImageGenLimit, usageFile);
     this.enabled = supportsImageGeneration(settings, apiTools);
   }
@@ -375,9 +388,9 @@ export function generatedImages(output: readonly ResponseItem[], size?: string):
 }
 
 /** Checks generated image dimensions from the bytes, independently of provider metadata. */
-export function decodeGeneratedImage(base64: string, size?: string, log?: ImageCallLog): ImageFile {
+export function decodeGeneratedImage(base64: string, size?: string, log?: ImageCallLog, maxBytes?: number): ImageFile {
   const limit = size === undefined ? DEFAULT_IMAGE_SIZE[DEFAULT_TOKEN_USAGE_MODE] : parseImageSize(size);
-  const { bytes: data, mimeType } = decodeImage(base64);
+  const { bytes: data, mimeType } = decodeImage(base64, maxBytes);
   if (log) {
     log.bytes = data.length;
   }

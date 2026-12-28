@@ -159,6 +159,11 @@
           "type": "string",
           "enum": ["png", "jpeg"],
           "description": "Preferred output for generation and edits. JPEG requests use compression 90. Omit to use the provider default. Both PNG and JPEG results are accepted."
+        },
+        "imageConversionCmd": {
+          "type": "string",
+          "pattern": "^(?=[\\s\\S]*\\{input\\})(?=[\\s\\S]*\\{output\\})[\\s\\S]+$",
+          "description": "Trusted shell command run for every generated and edited image before storage or delivery. Reads {input} and writes a JPEG or PNG to {output} in a temporary directory. Maximum input 25 MiB, output 5 MiB."
         }
       }
     },

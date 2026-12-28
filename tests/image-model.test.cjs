@@ -40,6 +40,27 @@ async function fixture(t) {
   return { dir, args };
 }
 
+/** Exercise a real converter process without requiring an installed image utility. */
+async function imageConverter(dir, result = pngFixture(3, 1)) {
+  const script = path.join(dir, 'convert image.cjs');
+  const record = path.join(dir, 'converted.jsonl');
+  const quote = value => process.platform === 'win32' ? `"${value}"` : `'${value.replaceAll("'", "'\\''")}'`;
+  await fs.writeFile(script, `
+    const fs = require('node:fs');
+    const [, , input, output, mode] = process.argv;
+    const size = fs.statSync(input).size;
+    fs.appendFileSync(${JSON.stringify(record)}, JSON.stringify({ input, output, size, cwd: process.cwd() }) + '\\n');
+    if (mode === 'fail') process.exit(7);
+    if (mode === 'missing') process.exit(0);
+    fs.writeFileSync(output, mode === 'invalid' ? 'invalid' : Buffer.from('${result.toString('base64')}', 'base64'));
+    if (mode === 'large') fs.truncateSync(output, 5 * 1024 * 1024 + 1);
+  `);
+  return {
+    command: `${quote(process.execPath)} ${quote(script)} {input} {output}`,
+    runs: async () => (await fs.readFile(record, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  };
+}
+
 test('image model configuration validates model references, tool selection and edit limits', async t => {
   const { dir } = await fixture(t);
   const load = async (imageGen, fields = {}) => {
@@ -53,7 +74,7 @@ test('image model configuration validates model references, tool selection and e
   assert.equal((await load(undefined, { apiTools: ['image_generation'] })).imageGen, undefined);
   for (const maxEditRefs of [0, 1, 20]) {
     const config = await load({ ...imageGen, maxEditRefs }, fields);
-    assert.deepEqual(config.imageGen, { ...imageGen, maxEditRefs, preferredFormat: undefined });
+    assert.deepEqual(config.imageGen, { ...imageGen, maxEditRefs, preferredFormat: undefined, imageConversionCmd: undefined });
     assert.deepEqual(config.messager.localTools, ['image_generation']);
   }
   for (const maxEditRefs of [-1, 0.5, '1', null, false, 2 ** 53]) {
@@ -64,6 +85,11 @@ test('image model configuration validates model references, tool selection and e
   }
   for (const preferredFormat of ['jpg', 'PNG', 'webp', '', null, false, 0]) {
     await assert.rejects(load({ ...imageGen, preferredFormat }), /imageGen\.preferredFormat/);
+  }
+  const cmd = 'convert {input} {output}';
+  assert.equal((await load({ ...imageGen, imageConversionCmd: cmd })).imageGen.imageConversionCmd, cmd);
+  for (const imageConversionCmd of ['', 'convert {input}', 'convert {output}', 0, null]) {
+    await assert.rejects(load({ ...imageGen, imageConversionCmd }), /imageGen\.imageConversionCmd/);
   }
   for (const invalid of [null, 'art/image-id', {}, { type: 'model' }, { ...imageGen, type: 'hosted' }, { ...imageGen, model: 'bad' }]) {
     await assert.rejects(load(invalid), /chats\[0\]\.imageGen/);
@@ -259,11 +285,12 @@ test('completed local generation survives pruning even when the original request
 
 test('edit tool resolves ordered conversation IDs without read_image and uploads only selected bytes', async t => {
   const { dir } = await fixture(t);
+  const converter = await imageConverter(dir);
   const models = await ModelRegistry.load(dir, ['chat/chat', 'art/image-id']);
   const sent = [];
   registerMessager('edit-model', () => ({ name: 'edit-model', reply: async (_, outgoing) => sent.push(outgoing) }));
   const server = new ChatServer({ chats: [{ messager: { name: 'edit-model', replier: 'chat/chat',
-    localTools: ['image_generation'] }, imageGen: { ...imageGen, maxEditRefs: 2 }, filters: [] }] }, dir);
+    localTools: ['image_generation'] }, imageGen: { ...imageGen, maxEditRefs: 2, imageConversionCmd: converter.command }, filters: [] }] }, dir);
   t.after(() => server.close());
   await server.memory.start();
   const [chat] = server.buildChats(models);
@@ -298,7 +325,12 @@ test('edit tool resolves ordered conversation IDs without read_image and uploads
   const files = body.getAll('image[]');
   assert.deepEqual(await Promise.all(files.map(async file => Buffer.from(await file.arrayBuffer()))), [second, bytes]);
   assert.ok(!JSON.stringify(requests).includes(png));
-  assert.deepEqual(sent[0].images, [image]);
+  const converted = pngFixture(3, 1);
+  assert.deepEqual(sent[0].images, [{ ...image, data: converted }]);
+  assert.equal((await converter.runs()).length, 1);
+  const cache = server.images.forConversation('scope');
+  const cached = (await cache.list()).find(entry => entry.deliveryStatus === 'sent');
+  assert.equal((await cache.get(cached.id)).dataUrl, 'data:image/png;base64,' + converted.toString('base64'));
 });
 
 test('edit-only cache access reuses filter downloads without enabling filter lookup tools', async t => {
@@ -472,6 +504,88 @@ test('image CLI accepts PNG for a JPEG preference and protects alternate filenam
   await fs.writeFile(alternate, 'keep');
   await assert.rejects(runTestImageGen([...flags, '--force']), { code: 'EEXIST' });
   assert.equal(await fs.readFile(alternate, 'utf8'), 'keep');
+});
+
+test('image testers and chat enforce the same byte limit for 2560x1440 PNGs', async t => {
+  const { dir, args } = await fixture(t);
+  const large = pngFixture(2560, 1440, 6 * 1024 * 1024);
+  const payload = JSON.stringify({ data: [{ b64_json: large.toString('base64') }] });
+  const oversize = () => new Response(payload, { headers: { 'Content-Length': String(payload.length) } });
+  const fetch = t.mock.method(globalThis, 'fetch', oversize);
+  const flags = [...args, '--width', '2560', '--length', '1440', '--output', path.join(dir, 'large.png')];
+  await assert.rejects(runTestImageGen(flags), /Content-Length.*5 MiB/);
+  await assert.rejects(runTestImageEdit(flags), /Content-Length.*5 MiB/);
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.deepEqual(await fs.readdir(dir), []);
+  await assert.rejects(createImage({ baseUrl: 'http://fixture', prompt: 'test', model: 'id', apiKey: 'key',
+    sizeLimit: '2560x1440', references: [] }), /Content-Length.*5 MiB/);
+  fetch.mock.mockImplementation(async url => url.endsWith('/edits') ? oversize() : imageResponse());
+  await assert.rejects(runTestImageEdit(flags), /Content-Length.*5 MiB/);
+  assert.deepEqual(await fs.readdir(dir), ['large-source.png']);
+});
+
+test('image testers convert every result before saving and reusing the edit source', async t => {
+  const { dir, args } = await fixture(t);
+  const converted = pngFixture(3, 1);
+  const converter = await imageConverter(dir, converted);
+  const large = pngFixture(2560, 1440, 6 * 1024 * 1024);
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (_, { body }) => {
+    requests.push(body);
+    return requests.length === 2 ? Response.json({ data: [{ b64_json: large.toString('base64') }] }) : imageResponse();
+  });
+  const flags = [...args, '--width', '2560', '--length', '1440', '--image-conversion-cmd', converter.command];
+  await runTestImageGen([...flags, '--output', path.join(dir, 'gen.png')]);
+  await runTestImageEdit([...flags, '--output', path.join(dir, 'edit.png')]);
+  for (const file of ['gen.png', 'edit-source.png', 'edit.png']) {
+    assert.deepEqual(await fs.readFile(path.join(dir, file)), converted);
+  }
+  assert.equal(JSON.parse(requests[1]).output_format, undefined);
+  assert.equal(requests[2].has('output_format'), false);
+  assert.deepEqual(Buffer.from(await requests[2].get('image').arrayBuffer()), converted);
+  const runs = await converter.runs();
+  assert.deepEqual(runs.map(run => run.size), [bytes.length, large.length, bytes.length]);
+  for (const run of runs) {
+    assert.equal(run.input, 'input.png');
+    assert.equal(run.output, 'output.jpg');
+    await assert.rejects(fs.stat(run.cwd), { code: 'ENOENT' });
+  }
+});
+
+test('conversion errors never save or upload the unconverted source', async t => {
+  const { dir, args } = await fixture(t);
+  const converter = await imageConverter(dir);
+  const fetch = t.mock.method(globalThis, 'fetch', imageResponse);
+  const flags = [...args, '--output', path.join(dir, 'fail.png'), '--image-conversion-cmd'];
+  await assert.rejects(runTestImageEdit([...flags, 'bad {output}']), /--image-conversion-cmd/);
+  assert.equal(fetch.mock.callCount(), 0);
+  for (const [mode, expected] of [['fail', /exit 7/], ['missing', /did not create/],
+    ['invalid', /Only PNG/], ['large', /5 MiB/]]) {
+    await assert.rejects(runTestImageEdit([...flags, converter.command + ' ' + mode]), expected);
+  }
+  await assert.rejects(runTestImageEdit([...flags, converter.command, '--width', '2']), /imageWidthLimit/);
+  assert.equal(fetch.mock.callCount(), 5);
+  assert.ok(!(await fs.readdir(dir)).some(file => file.endsWith('.png')));
+  for (const run of await converter.runs()) {
+    await assert.rejects(fs.stat(run.cwd), { code: 'ENOENT' });
+  }
+});
+
+test('image responses distinguish missing, empty and oversized bodies', async t => {
+  const { dir, args } = await fixture(t);
+  const flags = [...args, '--output', path.join(dir, 'test.png')];
+  const responses = [
+    new Response(null, { status: 204 }), new Response(''),
+    new Response('x', { headers: { 'Content-Length': '40000000' } }),
+    new Response(Buffer.alloc(7 * 1024 * 1024))
+  ];
+  t.mock.method(globalThis, 'fetch', async () => responses.shift());
+  await assert.rejects(runTestImageGen(flags), /no body .*204/);
+  await assert.rejects(runTestImageGen(flags), /body is empty .*200/);
+  await assert.rejects(runTestImageGen(flags), /Content-Length of 40000000 bytes.*5 MiB/);
+  await assert.rejects(createImage({ baseUrl: 'http://fixture', prompt: 'test', model: 'id', apiKey: 'key',
+    sizeLimit: '2560x1440', references: [] }), /at least 7340032 bytes.*5 MiB/);
+  assert.deepEqual(await fs.readdir(dir), []);
 });
 
 test('image CLI defaults dimensions independently and checks sizes before editing', async t => {

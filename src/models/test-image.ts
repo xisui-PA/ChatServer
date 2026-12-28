@@ -4,7 +4,7 @@ import { DEFAULT_MODEL_TIMEOUT_MS } from '../limit';
 import { ImageFile } from '../messagers/interface';
 import { CliError, hasFlag, optionalValue } from './cli-support';
 import { checkOutput, loadTestModel, parseCommandOptions } from './command-support';
-import { parseImageSize } from './image-generation';
+import { parseImageConversionCmd, parseImageSize } from './image-generation';
 import { createImage } from './images-client';
 
 const DEFAULT_DIMENSION = 2048;
@@ -25,8 +25,10 @@ Options:
   --length <pixels>    Requested image height (default: ${DEFAULT_DIMENSION})
   --prompt <text>      Generation prompt (default: "${DEFAULT_PROMPT}")
 ${edit ? `  --edit-prompt <text> Edit instructions (default: "${DEFAULT_EDIT}")\n` : ''}  --output <path>      PNG or JPEG file (default: image-${edit ? 'edit' : 'gen'}-test.png)
-                       The extension sets the preferred request format.
-                       The saved extension follows the returned image format.
+                       The saved extension follows the final image format.
+  --image-conversion-cmd <cmd>  Convert each image using {input} and {output}.
+                       With conversion, use the provider's default format
+                       and apply the 5 MiB limit to the converted image.
   --force              Overwrite existing files at the requested paths
   --timeout <ms>       Per-request timeout (default: provider setting or ${DEFAULT_MODEL_TIMEOUT_MS})
   --config_dir <dir>   Config folder
@@ -37,7 +39,7 @@ ${edit ? `  --edit-prompt <text> Edit instructions (default: "${DEFAULT_EDIT}")\
 async function testImage(argv: string[], edit: boolean): Promise<void> {
   const cli = parseCommandOptions(argv, {
     valueFlags: { '--provider': 'provider', '--name': 'name', '--prompt': 'prompt', '--output': 'output',
-      '--width': 'width', '--length': 'length',
+      '--width': 'width', '--length': 'length', '--image-conversion-cmd': 'conversion',
       '--timeout': 'timeout', ...(edit ? { '--edit-prompt': 'editPrompt' } : {}) },
     booleanFlags: { '--force': 'force' }
   });
@@ -58,6 +60,12 @@ async function testImage(argv: string[], edit: boolean): Promise<void> {
   } catch {
     throw new CliError('--width and --length must each be an integer from 1 to 16384 pixels.');
   }
+  let imageConversionCmd: string | undefined;
+  try {
+    imageConversionCmd = parseImageConversionCmd(optionalValue(cli, 'conversion'));
+  } catch {
+    throw new CliError('--image-conversion-cmd must contain {input} and {output}.');
+  }
   const output = path.resolve(optionalValue(cli, 'output') ?? (edit ? 'image-edit-test.png' : 'image-gen-test.png'));
   const ext = path.extname(output);
   if (!/^\.(png|jpe?g)$/i.test(ext)) {
@@ -76,7 +84,9 @@ async function testImage(argv: string[], edit: boolean): Promise<void> {
     const started = performance.now();
     let image: ImageFile;
     try {
-      image = await createImage({ ...endpoint, prompt, references, format, size, sizeLimit: size });
+      image = await createImage({
+        ...endpoint, prompt, references, format: imageConversionCmd ? undefined : format, imageConversionCmd, size, sizeLimit: size
+      });
     } catch (error) {
       console.error(`[models] Image request failed after ${Math.round(performance.now() - started)} ms (configured timeout ${endpoint.timeoutMs} ms).`);
       throw error;

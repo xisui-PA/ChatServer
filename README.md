@@ -265,6 +265,7 @@ Each `chats` entry has a `messager` and optional `filters`:
 | `imageGen` | Optional dedicated model for the local `image_generation` tool. Requires `type: "model"` and a `model` reference from `models.json`. Takes precedence over hosted generation. |
 | `imageGen.maxEditRefs` | Maximum number of reference images per local edit, including the image being edited. Set to `0` for generation only. Omit for no application limit. |
 | `imageGen.preferredFormat` | Optional `"png"` or `"jpeg"` preference for dedicated generation and editing. Omit to use the provider's default. |
+| `imageGen.imageConversionCmd` | Optional local command that converts every result from the dedicated model before caching or delivery. Requires `{input}` and `{output}`. |
 
 The former `messager.tools` field has been replaced by `messager.localTools`;
 rename it in existing configurations. The old field is rejected with a migration
@@ -353,6 +354,10 @@ reference IDs, image contents, credentials and raw error messages.
 | `failed stage=… request=none` | ChatServer stopped this call locally. Check the stage for invalid arguments, unavailable references, quota or a repeat attempt. |
 | `request=started` | ChatServer initiated an Images API request. This alone does not confirm that the provider received it. |
 | `failed stage=network` | The request failed before response headers arrived. Check `cause` for a network error code when available. |
+| `failed stage=response-missing` | The provider returned a successful HTTP status with no response body. |
+| `failed stage=response-size` | The JSON response exceeded the byte limit for a base64 image and response metadata. |
+| `failed stage=conversion` | The converter failed, timed out, or produced a missing, empty or oversized file. |
+| `failed stage=converted-image-validation` | The converter output failed image validation. |
 | `failed stage=dimensions` | The returned image exceeded the configured dimensions or had an invalid size. Compare `size` with the starting line's `limit`. |
 | `completed` | The image passed validation. Caching and chat delivery happen afterward. |
 
@@ -406,6 +411,30 @@ out of the request.
 
 Hosted generation still prefers JPEG with compression 90. An explicit PNG
 format or transparent background in the hosted tool requests PNG instead.
+
+To convert every dedicated model result to JPEG on Windows, add this
+property inside `imageGen`. It uses Windows PowerShell and `System.Drawing`.
+
+```json
+{
+  "type": "model",
+  "model": "art/your-image-model-id",
+  "imageConversionCmd": "powershell.exe -NoProfile -NonInteractive -Command \"$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Drawing; $img=[System.Drawing.Image]::FromFile('{input}'); try { $img.Save('{output}', [System.Drawing.Imaging.ImageFormat]::Jpeg) } finally { $img.Dispose() }\""
+}
+```
+
+Only use a trusted command. ChatServer runs it once for every generated or
+edited image, including small files, in a fresh temporary directory. The shell
+receives `input.png` or `input.jpg` for `{input}` and `output.jpg` for `{output}`.
+The actual output bytes determine the saved format. The converter has 30
+seconds to exit successfully. ChatServer removes the temporary files after
+each run. A failed conversion stops delivery and never falls back to the original.
+
+With conversion enabled, the provider may return up to 25 MiB per image.
+Both the original and converted images must fit the configured dimensions.
+The final JPEG or PNG must fit the same 5 MiB limit as an unconverted result.
+Only the converted image goes to the cache and messager. Hosted generation
+and incoming edit references are unchanged.
 
 ChatServer accepts JPEG and PNG results and checks the actual bytes against
 both dimension limits and the 5 MiB limit per image. JPEGs must include a
@@ -688,13 +717,23 @@ npm run model:test-image-edit -- --provider art --name my-image-model --prompt "
 Both commands default to 2048 × 2048 pixels. Set `--width` and `--length`
 (height) independently to request a size supported by your provider. The edit
 tester uses the same size for generation and editing. Both commands reject
-results that exceed either requested dimension.
+results that exceed either requested dimension and enforce the same 5 MiB
+per-image limit as chat.
 
 Both prompts are optional. The edit example saves `edited-source.png` before
 uploading it and writes the result to `edited.png`. With no `--output`, the
 commands use `image-gen-test.png` and `image-edit-test.png` respectively.
-The testers use the output extension as the preference for both generation
-and editing. Choose `.png` for PNG or `.jpg` or `.jpeg` for JPEG.
+By default, the testers use the output extension as the provider preference
+for both generation and editing. Choose `.png` for PNG or `.jpg` or `.jpeg` for JPEG.
+With `--image-conversion-cmd`, both testers let the provider choose its format.
+The edit tester converts the source before saving and uploading it, then
+converts the edit before saving. The same conversion and size checks apply as
+in chat. For example, run this in Windows Command Prompt with your provider name.
+
+```bat
+npm run model:test-image-edit -- --provider art --name MiniMax-H3-Image --width 2560 --length 1440 --output edited.jpg --image-conversion-cmd "powershell.exe -NoProfile -NonInteractive -Command $ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Drawing; $img=[System.Drawing.Image]::FromFile('{input}'); try { $img.Save('{output}', [System.Drawing.Imaging.ImageFormat]::Jpeg) } finally { $img.Dispose() }"
+```
+
 Both commands accept PNG and JPEG and print
 the saved paths. If the returned format differs, the tester adjusts the
 extension to `.png` or `.jpg`. `--force` only overwrites files at the original

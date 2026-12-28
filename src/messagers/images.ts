@@ -1,4 +1,4 @@
-import { MAX_ENCODED_IMAGE_BYTES, MAX_IMAGE_BYTES } from '../limit';
+import { MAX_IMAGE_BYTES } from '../limit';
 import { MediaUnavailableError } from './media';
 import type { ConversationMessage, IncomingImage } from './interface';
 
@@ -13,13 +13,13 @@ export function imageAuthor(source: ConversationMessage, image: IncomingImage): 
 export class ImageUnavailableError extends MediaUnavailableError {}
 
 /** Accepts actual image bytes, independently of the transport's declared format. */
-export function decodeImage(data: string): { bytes: Buffer; mimeType: string } {
-  if (!data || data.length > MAX_ENCODED_IMAGE_BYTES || data.length % 4 !== 0 ||
+export function decodeImage(data: string, maxBytes = MAX_IMAGE_BYTES): { bytes: Buffer; mimeType: string } {
+  if (!data || data.length > 4 * Math.ceil(maxBytes / 3) || data.length % 4 !== 0 ||
     !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
-    throw new Error(`Image must contain valid base64 data no larger than ${MAX_IMAGE_BYTES / (1024 * 1024)} MiB.`);
+    throw new Error(`Image must contain valid base64 data no larger than ${maxBytes / (1024 * 1024)} MiB.`);
   }
   const bytes = Buffer.from(data, 'base64');
-  if (bytes.length > MAX_IMAGE_BYTES || bytes.toString('base64') !== data) {
+  if (bytes.length > maxBytes || bytes.toString('base64') !== data) {
     throw new Error('Image contains invalid or oversized base64 data.');
   }
   let mimeType: string;
