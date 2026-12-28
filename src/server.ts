@@ -211,6 +211,11 @@ export class ChatServer {
         const ordinal = quotaScopes.slice(0, index).filter(previous => previous() === identity).length;
         const key = createHash('sha256').update(JSON.stringify([identity, ordinal])).digest('hex');
         return path.join(this.configDir, 'image-generation', `${key}.usage.json`);
+      }, (line, failed) => {
+        const entry = `image_generation ${line}`;
+        trace?.(entry);
+        const write = failed ? console.warn : console.log;
+        write(`[chat:${name}] ${entry}`);
       });
       const imageTool = imageGeneration.enabled && imageGeneration.model
         ? new GenerateImageTool(models.getImageModel(imageGeneration.model), imageGeneration) : undefined;

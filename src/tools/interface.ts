@@ -1,5 +1,6 @@
 import type { CachedImage } from '../conversations/image-store';
 import type { ImageFile } from '../messagers/interface';
+import type { ImageCallLog } from '../models/image-generation';
 import { isRecord, isString } from '../type-guards';
 
 /** Native image attachments are kept separate from JSON tool output. */
@@ -40,6 +41,7 @@ export interface Tool {
 }
 
 export interface ToolExecutionContext {
+  imageCall?: ImageCallLog;
   /** Headroom for the complete result, including its text and native images. */
   resultTokenBudget?: number;
   /** Native image headroom remaining after the current model history and result text reserve. */

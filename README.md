@@ -340,6 +340,20 @@ This also works with previously generated images. Missing or excess references
 stop the edit before upload. Provider limits still apply when `imageGen.maxEditRefs`
 is omitted. Setting it to zero leaves generation and image analysis available.
 
+For a dedicated image model, look for `image_generation` in the server console
+or, with `--verbose`, in `chatserver-verbose.log`. Call numbers start at 1 for
+each reply and continue across model retries. These entries omit prompts,
+reference IDs, image contents, credentials and raw error messages.
+
+| Log entry | Meaning |
+| --- | --- |
+| `calls=0 request=none` | The replier finished without calling the image tool. |
+| `failed stage=… request=none` | ChatServer stopped this call locally. Check the stage for invalid arguments, unavailable references, quota or a repeat attempt. |
+| `request=started` | ChatServer initiated an Images API request. This alone does not confirm that the provider received it. |
+| `failed stage=network` | The request failed before response headers arrived. Check `cause` for a network error code when available. |
+| `failed stage=dimensions` | The returned image exceeded the configured dimensions or had an invalid size. Compare `size` with the starting line's `limit`. |
+| `completed` | The image passed validation. Caching and chat delivery happen afterward. |
+
 Without `imageGen`, the replier can use the provider-hosted
 [`image_generation` Responses tool](https://developers.openai.com/api/docs/guides/tools-image-generation).
 To enable it, put these settings inside `messager`.

@@ -1,11 +1,12 @@
 import { MAX_ENCODED_IMAGE_BYTES, MEDIA_RESPONSE_OVERHEAD_BYTES } from '../limit';
 import { ImageFile } from '../messagers/interface';
 import { isRecord, isString } from '../type-guards';
-import { decodeGeneratedImage } from './image-generation';
+import { decodeGeneratedImage, ImageCallLog } from './image-generation';
 import type { ModelEndpoint } from './model-http';
 import { ResponsesApiError, resolveModelTimeoutMs } from './responses-client';
 
 export interface ImageInput {
+  log?: ImageCallLog;
   prompt: string;
   references: readonly ImageFile[];
   sizeLimit: string;
@@ -92,16 +93,26 @@ export async function createImage(request: ImageRequest): Promise<ImageFile> {
   const timeoutMs = resolveModelTimeoutMs(request.timeoutMs);
   const deadline = AbortSignal.timeout(timeoutMs);
   const signal = request.signal ? AbortSignal.any([request.signal, deadline]) : deadline;
+  const log = request.log;
+  log?.request(timeoutMs, request.sizeLimit);
   try {
     const response = await fetch(url, { method: 'POST', headers, body, signal, redirect: 'error', dispatcher: request.dispatcher });
+    if (log) {
+      log.status = response.status;
+    }
     if (!response.ok) {
+      log?.step('http');
       await response.body?.cancel();
       throw new ResponsesApiError(`Image request to ${endpoint} failed with HTTP ${response.status}.`, response.status);
     }
-    return decodeGeneratedImage(await readImageResult(response), request.sizeLimit);
+    log?.step('response');
+    const result = await readImageResult(response);
+    log?.step('image-validation');
+    return decodeGeneratedImage(result, request.sizeLimit, log);
   } catch (error) {
     request.signal?.throwIfAborted();
     if (deadline.aborted) {
+      log?.step('timeout');
       throw new ResponsesApiError(`Image request to ${endpoint} timed out after ${timeoutMs} ms.`);
     }
     throw error;

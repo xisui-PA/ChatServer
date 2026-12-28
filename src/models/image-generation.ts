@@ -49,6 +49,59 @@ export interface ImageGenerationSettings {
   weeklyImageGenLimit?: number;
 }
 
+type ImageLog = (line: string, failed?: boolean) => void;
+
+/** A local tool call may fail before it ever makes an Images API request. */
+export class ImageCallLog {
+  private stage = 'arguments';
+  public status?: number;
+  public dimensions?: string;
+  public bytes?: number;
+  private operation = 'unknown';
+  private started?: number;
+
+  public constructor(private readonly write: ImageLog, private readonly call: number) {}
+
+  public step(stage: string): void {
+    this.stage = stage;
+  }
+
+  public references(count: number): void {
+    this.operation = `${count ? 'edit' : 'generate'} refs=${count}`;
+  }
+
+  public request(timeoutMs: number, limit: string): void {
+    this.stage = 'network';
+    this.started = performance.now();
+    this.write(`call=${this.call} operation=${this.operation} request=started timeoutMs=${timeoutMs} limit=${limit}`);
+  }
+
+  public finish(failed: boolean, error?: unknown): void {
+    const fields = [
+      `call=${this.call} operation=${this.operation}`,
+      failed ? `failed stage=${this.stage}` : 'completed',
+      this.started === undefined ? 'request=none' : `elapsedMs=${Math.round(performance.now() - this.started)}`
+    ];
+    if (this.status !== undefined) {
+      fields.push(`http=${this.status}`);
+    }
+    if (this.dimensions) {
+      fields.push(`size=${this.dimensions}`);
+    }
+    if (this.bytes !== undefined) {
+      fields.push(`bytes=${this.bytes}`);
+    }
+    // Raw messages can include JSON arguments, file paths, URLs, or response bodies.
+    const cause = error instanceof Error && error.cause !== undefined ? error.cause : error;
+    if (isRecord(cause) && isString(cause.code) && /^[A-Z][A-Z0-9_]{1,63}$/.test(cause.code)) {
+      fields.push(`cause=${cause.code}`);
+    } else if (cause instanceof Error && cause.message === 'unexpected redirect') {
+      fields.push('cause=redirect');
+    }
+    this.write(fields.join(' '), failed);
+  }
+}
+
 /** A dedicated model takes precedence over hosted generation and respects the local allowlist. */
 export function supportsImageGeneration(settings: ImageGenerationSettings, apiTools: readonly ApiToolSpec[] = []): boolean {
   if (settings.dailyImageGenLimit === 0 || settings.weeklyImageGenLimit === 0) {
@@ -74,7 +127,8 @@ export class ImageGenerationPolicy {
     settings: ImageGenerationSettings = {},
     apiTools: readonly ApiToolSpec[] = [],
     mode: TokenUsageMode = DEFAULT_TOKEN_USAGE_MODE,
-    usageFile?: string | (() => string)
+    usageFile?: string | (() => string),
+    public readonly log?: ImageLog
   ) {
     const defaults = DEFAULT_IMAGE_SIZE[mode];
     const width = parseImageDimension(settings.imageWidthLimit === undefined ? defaults.width : settings.imageWidthLimit);
@@ -311,9 +365,12 @@ export function generatedImages(output: readonly ResponseItem[], size?: string):
 }
 
 /** Checks generated image dimensions from the bytes, independently of provider metadata. */
-export function decodeGeneratedImage(base64: string, size?: string): ImageFile {
+export function decodeGeneratedImage(base64: string, size?: string, log?: ImageCallLog): ImageFile {
   const limit = size === undefined ? DEFAULT_IMAGE_SIZE[DEFAULT_TOKEN_USAGE_MODE] : parseImageSize(size);
   const { bytes: data, mimeType } = decodeImage(base64);
+  if (log) {
+    log.bytes = data.length;
+  }
   let dimensions: { width: number; height: number };
   if (mimeType === 'image/jpeg') {
     dimensions = jpegDimensions(data);
@@ -326,7 +383,11 @@ export function decodeGeneratedImage(base64: string, size?: string): ImageFile {
     throw new Error('Provider must return a PNG or JPEG image with dimensions.');
   }
   const { width, height } = dimensions;
+  if (log) {
+    log.dimensions = `${width}x${height}`;
+  }
   if (width === 0 || height === 0 || width > limit.width || height > limit.height) {
+    log?.step('dimensions');
     throw new Error(`Generated image exceeds imageWidthLimit ${limit.width} or imageHeightLimit ${limit.height}, or has invalid dimensions.`);
   }
   if (mimeType === 'image/png') {

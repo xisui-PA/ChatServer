@@ -5,7 +5,7 @@ import { readConversationImage } from '../models/conversation-input';
 import { ImageGenerationPolicy } from '../models/image-generation';
 import { ImageModel } from '../models/images-client';
 import { ResponsesApiError } from '../models/responses-client';
-import { GeneratedImageResult, stringArgument, Tool, toolArguments, ToolDefinition } from './interface';
+import { GeneratedImageResult, stringArgument, Tool, toolArguments, ToolDefinition, ToolExecutionContext } from './interface';
 
 /** Each reply gets a fresh instance, shared by all its tool rounds and retries. */
 export class GenerateImageTool implements Tool {
@@ -40,33 +40,45 @@ export class GenerateImageTool implements Tool {
     return new GenerateImageTool(this.model, this.policy, message);
   }
 
-  public async execute(args: unknown, signal?: AbortSignal): Promise<GeneratedImageResult> {
+  public async execute(args: unknown, signal?: AbortSignal, context?: ToolExecutionContext): Promise<GeneratedImageResult> {
     signal?.throwIfAborted();
+    const log = context?.imageCall;
     if (this.attempted) {
+      log?.step('already-attempted');
       throw new Error('An image request was already made for this reply.');
     }
     const fields = toolArguments(args, ['prompt', 'imageIds']);
-    const prompt = stringArgument(fields, 'prompt', MAX_TOOL_ARGUMENT_CHARS);
     const limit = this.policy.maxEditRefs;
     const ids = limit === 0 && fields.imageIds === undefined ? [] : fields.imageIds;
+    if (Array.isArray(ids)) {
+      log?.references(ids.length);
+    }
+    log?.step('prompt');
+    const prompt = stringArgument(fields, 'prompt', MAX_TOOL_ARGUMENT_CHARS);
+    log?.step('image-ids');
     if (!Array.isArray(ids)) {
+      log?.step(ids === undefined ? 'missing-image-ids' : 'invalid-image-ids');
       throw new Error('imageIds must be an array. Use [] to generate a new image.');
     }
     if (limit !== undefined && ids.length > limit) {
+      log?.step(limit === 0 ? 'editing-disabled' : 'reference-limit');
       throw new Error(limit === 0 ? 'Image editing is disabled.' : 'Too many edit references.');
     }
     const imageIds = ids.map(id => stringArgument({ imageId: id }, 'imageId', MAX_MEMORY_ID_CHARS));
     if (new Set(imageIds).size !== imageIds.length) {
+      log?.step('duplicate-reference');
       throw new Error('Each edit reference must have a distinct image ID.');
     }
     const references: ImageFile[] = [];
     for (const imageId of imageIds) {
+      log?.step('reference-lookup');
       signal?.throwIfAborted();
       const image = this.message && await readConversationImage(this.message, imageId, signal);
       signal?.throwIfAborted();
       if (!image) {
         throw new Error('An edit reference is unavailable or expired. Ask for it again.');
       }
+      log?.step('reference-format');
       const { bytes, mimeType } = decodeImage(image.dataUrl.slice(image.dataUrl.indexOf(',') + 1));
       if (mimeType === 'image/gif') {
         throw new Error('Edit references must be PNG, JPEG or WebP.');
@@ -74,6 +86,7 @@ export class GenerateImageTool implements Tool {
       references.push({ data: bytes, mimeType, filename: `reference-${references.length + 1}.${mimeType.slice(6)}` });
     }
     this.attempted = true;
+    log?.step('quota');
     const reservation = await this.policy.reserve();
     if (!reservation) {
       throw new Error('Image generation quota is unavailable.');
@@ -83,7 +96,8 @@ export class GenerateImageTool implements Tool {
       signal.throwIfAborted();
     }
     try {
-      const image = await this.model.generateImage({ prompt, references, sizeLimit: this.policy.size, format: 'jpeg' }, signal);
+      log?.step('provider');
+      const image = await this.model.generateImage({ prompt, references, sizeLimit: this.policy.size, format: 'jpeg', log }, signal);
       await reservation.finish(1);
       return new GeneratedImageResult(image);
     } catch (error) {

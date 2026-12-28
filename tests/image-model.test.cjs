@@ -80,6 +80,8 @@ test('local image generation uses the separate provider once, caches before retr
   const requests = [];
   const images = [];
   const sent = [];
+  const warnings = [];
+  t.mock.method(console, 'warn', line => warnings.push(String(line)));
   registerMessager('image-model', () => ({ name: 'image-model', start() {}, close() {},
     reply: async (_, outgoing) => sent.push(outgoing) }));
   const server = new ChatServer({ chats: [{ messager: { name: 'image-model', replier: 'chat/chat',
@@ -113,6 +115,7 @@ test('local image generation uses the separate provider once, caches before retr
   assert.match(requests[0].instructions, /Ignore image editing/);
   assert.ok(!requests[0].tools?.some(tool => tool.name === 'image_generation'));
   assert.match(requests[1].instructions, /Editing is disabled/);
+  assert.match(requests[1].instructions, /send at most one image per chat snapshot.*call image_generation only once/);
   assert.equal(requests[1].tools.some(tool => tool.type === 'image_generation'), false);
   const tool = requests[1].tools.find(tool => tool.name === 'image_generation');
   assert.equal(tool.type, 'function');
@@ -122,12 +125,76 @@ test('local image generation uses the separate provider once, caches before retr
   assert.deepEqual(images[0].request, { model: 'image-id', prompt: 'Paint a cat.', n: 1, size: 'auto',
     output_format: 'jpeg', output_compression: 90 });
   assert.equal(requests.length, 4);
+  const results = requests[2].input.filter(item => item.type === 'function_call_output').map(item => JSON.parse(item.output));
+  assert.deepEqual(results.map(result => result.ok), [true, false]);
+  assert.match(results[1].error, /already made for this reply/);
+  assert.match(warnings.join('\n'), /image_generation call=2 .*failed stage=already-attempted request=none/);
   assert.match(requests[3].instructions, /already generated/);
   assert.ok(requests.slice(2).every(r => !r.tools?.some(tool => tool.name === 'image_generation')));
   assert.ok(!JSON.stringify(requests).includes(png));
   assert.deepEqual(sent.map(m => m.images), [[image]]);
   assert.equal((await server.images.forConversation('scope').list())[0].deliveryStatus, 'sent');
   assert.equal(await chat.replier.imageGeneration.reserve(), undefined);
+});
+
+test('image diagnostics distinguish no call, local rejection and provider outcomes without logging payloads', async t => {
+  const { dir } = await fixture(t);
+  const lines = [];
+  for (const level of ['log', 'warn']) {
+    t.mock.method(console, level, line => lines.push(String(line)));
+  }
+  registerMessager('image-log', () => ({ name: 'image-log', start() {}, close() {}, reply() {} }));
+  const server = new ChatServer({ chats: [{ messager: { name: 'image-log', replier: 'chat/chat',
+    localTools: ['image_generation'], dailyImageGenLimit: 3 }, imageGen, filters: [] }] }, dir, true);
+  t.after(() => server.close());
+  await server.start();
+  const [chat] = server.started;
+  const replies = [];
+  const responses = [
+    () => new Response('private response', { status: 400 }),
+    () => { throw new TypeError('fetch failed', { cause: Object.assign(new Error('private host'), { code: 'UND_ERR_SOCKET' }) }); },
+    () => Response.json({ data: [{ b64_json: pngFixture(1, 2048).toString('base64') }] }),
+    imageResponse
+  ];
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.endsWith('/responses')) {
+      return Response.json(replies.shift());
+    }
+    return responses.shift()();
+  });
+  async function run(...calls) {
+    if (calls.length) {
+      replies.push({ output: calls });
+    }
+    replies.push({ output: [], output_text: JSON.stringify({ reply: true, text: 'private reply',
+      memoryUpdates: { notes: [], forget: [] } }) });
+    await server.handleMessage({ chat, memoryKey: 'scope', selfRevision: 0 }, message, 0);
+  }
+  await run();
+  await run({ ...call([]), arguments: '{"prompt":"private prompt" oops}' }, call(undefined, '2'), call(['private ref'], '3'));
+  await run(call([]), call([], '2'));
+  await run(call([]));
+  await run(call([]));
+  await run(call([]));
+  await run(call([]));
+  await server.close();
+  assert.equal(responses.length, 0);
+  const verbose = await fs.readFile(path.join(dir, 'chatserver-verbose.log'), 'utf8');
+  for (const output of [lines.join('\n'), verbose]) {
+    assert.match(output, /image_generation calls=0 request=none/);
+    assert.match(output, /stage=invalid-json request=none/);
+    assert.match(output, /stage=missing-image-ids request=none/);
+    assert.match(output, /operation=edit refs=1 failed stage=reference-lookup request=none/);
+    assert.match(output, /stage=http elapsedMs=\d+ http=400/);
+    assert.match(output, /call=2 .*stage=already-attempted request=none/);
+    assert.match(output, /stage=network .*cause=UND_ERR_SOCKET/);
+    assert.match(output, /stage=dimensions .*http=200 size=1x2048/);
+    assert.match(output, new RegExp('operation=generate refs=0 completed elapsedMs=\\d+ http=200 size=1x1 bytes=' + bytes.length));
+    assert.match(output, /stage=quota request=none/);
+    assert.equal(output.match(/request=started/g).length, 4);
+    assert.doesNotMatch(output, /private|Paint a cat|art-key|chat-key|fixture\/v1/);
+    assert.ok(!output.includes(png));
+  }
 });
 
 test('completed local generation survives pruning even when the original request fills the budget', async t => {

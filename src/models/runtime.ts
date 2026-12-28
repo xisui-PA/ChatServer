@@ -13,7 +13,7 @@ import { withModelRetries } from './retry';
 import { AudioFile, ImageFile } from '../messagers/interface';
 import { createTranscription, createTranscriptionResult, TranscriptionModel, TranscriptionResult } from './transcriptions-client';
 import { createSpeech, SpeechModel } from './speech-client';
-import { generatedImages, ImageGenerationPolicy } from './image-generation';
+import { generatedImages, ImageCallLog, ImageGenerationPolicy } from './image-generation';
 import { createImage, ImageInput, ImageModel } from './images-client';
 import { isObject, isRecord, isString } from '../type-guards';
 
@@ -35,6 +35,7 @@ export interface GenerationOptions {
 interface GeneratedImageState {
   images: ImageFile[];
   output: ResponseItem[];
+  localCalls: number;
 }
 
 /** A configured model that accepts text or multimodal input and returns text. */
@@ -84,9 +85,12 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, Image
     const imageGeneration = options.imageGeneration ?? new ImageGenerationPolicy({}, configured, this.limits.mode);
     const apiTools = imageGeneration.tools(configured);
     assertInputBudget(input, instructions, [...localTools.map((tool) => tool.definition), ...apiTools], this.limits.modelInputTokens);
-    const generated: GeneratedImageState = { images: [], output: [] };
+    const generated: GeneratedImageState = { images: [], output: [], localCalls: 0 };
     const generation = { ...options, localTools, apiTools, imageGeneration, generated };
     const result = await withModelRetries(() => this.generateOnce(input, instructions, signal, generation), signal);
+    if (imageGeneration.enabled && imageGeneration.model && generated.localCalls === 0) {
+      imageGeneration.log?.('calls=0 request=none');
+    }
     options.onCitations?.(result.citations);
     options.onImages?.(result.images ?? []);
     return result.outputText;
@@ -269,8 +273,14 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, Image
       const turn = [...output];
       const imageParts: Record<string, unknown>[] = [];
       for (const call of calls) {
+        const imageCall = call.name === 'image_generation' && imageGeneration?.log
+          ? new ImageCallLog(imageGeneration.log, ++generated.localCalls) : undefined;
         if (!isString(call.call_id) || !call.call_id || !isString(call.name) ||
           !isString(call.arguments) || callIds.has(call.call_id)) {
+          if (imageCall) {
+            imageCall.step('invalid-call');
+            imageCall.finish(true);
+          }
           throw new Error('Model returned a malformed or duplicate function call.');
         }
         callIds.add(call.call_id);
@@ -278,9 +288,13 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, Image
           ...history, ...turn, ...(imageParts.length > 0 ? [{ role: 'user', content: imageParts }] : []),
           { type: 'function_call_output', call_id: call.call_id, output: '' }
         ], instructions, definitions));
+        if (imageCall && usedCalls >= MAX_MODEL_TOOL_CALLS) {
+          imageCall.step('tool-budget');
+          imageCall.finish(true);
+        }
         const toolOutput = usedCalls < MAX_MODEL_TOOL_CALLS
           ? await runner.execute(call.name, call.arguments, signal, {
-            resultTokenBudget, imageTokenBudget: Math.max(0, resultTokenBudget - this.limits.toolResultTokens)
+            imageCall, resultTokenBudget, imageTokenBudget: Math.max(0, resultTokenBudget - this.limits.toolResultTokens)
           })
           : { output: JSON.stringify({ ok: false, error: 'Tool budget exhausted; answer using existing results.' }), images: [] };
         usedCalls += 1;

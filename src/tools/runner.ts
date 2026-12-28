@@ -24,18 +24,24 @@ export class ToolRunner {
 
   /** Converts argument/execution errors into data the model can act on. */
   public async execute(name: string, encodedArgs: string, signal?: AbortSignal, context?: ToolExecutionContext): Promise<ToolExecutionResult> {
-    signal?.throwIfAborted();
+    const log = context?.imageCall;
     try {
+      signal?.throwIfAborted();
       if (encodedArgs.length > MAX_TOOL_ARGUMENT_CHARS) {
+        log?.step('argument-size');
         throw new Error('Tool arguments exceed the size limit.');
       }
       const tool = this.tools.get(name);
       if (tool === undefined) {
+        log?.step('tool-disabled');
         throw new Error(`Tool "${name}" is not enabled.`);
       }
+      log?.step('invalid-json');
       const args: unknown = JSON.parse(encodedArgs);
+      log?.step('arguments');
       const result = await tool.execute(args, signal, context);
       if (result instanceof GeneratedImageResult) {
+        log?.finish(false);
         return { output: JSON.stringify({ ok: true, result: 'Image generated for delivery.' }), images: [], generatedImage: result.image };
       }
       signal?.throwIfAborted();
@@ -48,6 +54,10 @@ export class ToolRunner {
       }
       return { output, images };
     } catch (error) {
+      if (signal?.aborted) {
+        log?.step('cancelled');
+      }
+      log?.finish(true, error);
       signal?.throwIfAborted();
       return { output: JSON.stringify({ ok: false, error: error instanceof Error ? error.message : 'Tool execution failed.' }), images: [] };
     }

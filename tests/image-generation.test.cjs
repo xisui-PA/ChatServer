@@ -135,6 +135,7 @@ test('server requests automatic sizing, prompts with mode limits and validates r
     const size = `${width}x${height}`;
     assert.deepEqual(request.tools[0], { type: 'image_generation', size: 'auto', output_format: 'jpeg', output_compression: 90 });
     assert.ok(request.instructions.includes(`maximum dimensions are ${size} pixels`));
+    assert.match(request.instructions, /send at most one image per chat snapshot/);
     assert.match(request.instructions, /Smaller images are fine/);
     const decode = h => generatedImages([imageCall({ result: pngFixture(width, h).toString('base64') })], size);
     assert.equal(decode(height).length, 1);
