@@ -53,11 +53,17 @@ test('image model configuration validates model references, tool selection and e
   assert.equal((await load(undefined, { apiTools: ['image_generation'] })).imageGen, undefined);
   for (const maxEditRefs of [0, 1, 20]) {
     const config = await load({ ...imageGen, maxEditRefs }, fields);
-    assert.deepEqual(config.imageGen, { ...imageGen, maxEditRefs });
+    assert.deepEqual(config.imageGen, { ...imageGen, maxEditRefs, preferredFormat: undefined });
     assert.deepEqual(config.messager.localTools, ['image_generation']);
   }
   for (const maxEditRefs of [-1, 0.5, '1', null, false, 2 ** 53]) {
     await assert.rejects(load({ ...imageGen, maxEditRefs }), /imageGen\.maxEditRefs/);
+  }
+  for (const preferredFormat of ['png', 'jpeg']) {
+    assert.equal((await load({ ...imageGen, preferredFormat })).imageGen.preferredFormat, preferredFormat);
+  }
+  for (const preferredFormat of ['jpg', 'PNG', 'webp', '', null, false, 0]) {
+    await assert.rejects(load({ ...imageGen, preferredFormat }), /imageGen\.preferredFormat/);
   }
   for (const invalid of [null, 'art/image-id', {}, { type: 'model' }, { ...imageGen, type: 'hosted' }, { ...imageGen, model: 'bad' }]) {
     await assert.rejects(load(invalid), /chats\[0\]\.imageGen/);
@@ -71,6 +77,31 @@ test('image model configuration validates model references, tool selection and e
     const policy = new ImageGenerationPolicy({ imageGen, ...fields, ...disabled }, ['image_generation']);
     assert.equal(policy.enabled, false);
     assert.deepEqual(policy.tools([{ type: 'image_generation' }]), []);
+  }
+});
+
+test('the local image tool sends the configured format preference for both generation and editing', async t => {
+  const { dir } = await fixture(t);
+  const models = await ModelRegistry.load(dir, [imageGen.model]);
+  const model = models.getImageModel(imageGen.model);
+  const source = { imageAccess: { get: async () => ({ dataUrl: 'data:image/png;base64,' + png }) } };
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (_, { body }) => {
+    requests.push(body);
+    return imageResponse();
+  });
+  for (const preferredFormat of [undefined, 'png', 'jpeg']) {
+    const policy = new ImageGenerationPolicy({ imageGen: { ...imageGen, preferredFormat } });
+    for (const imageIds of [[], ['source']]) {
+      const tool = new GenerateImageTool(model, policy, source);
+      assert.deepEqual((await tool.execute({ prompt: 'Paint', imageIds })).image, image);
+    }
+    const generation = JSON.parse(requests.shift());
+    const edit = requests.shift();
+    assert.equal(generation.output_format, preferredFormat);
+    assert.equal(edit.get('output_format'), preferredFormat ?? null);
+    assert.equal(generation.output_compression, preferredFormat === 'jpeg' ? 90 : undefined);
+    assert.equal(edit.get('output_compression'), preferredFormat === 'jpeg' ? '90' : null);
   }
 });
 
@@ -122,8 +153,7 @@ test('local image generation uses the separate provider once, caches before retr
   assert.deepEqual(tool.parameters.required, ['prompt']);
   assert.equal(images.length, 1);
   assert.equal(images[0].headers.Authorization, 'Bearer art-key');
-  assert.deepEqual(images[0].request, { model: 'image-id', prompt: 'Paint a cat.', n: 1, size: 'auto',
-    output_format: 'jpeg', output_compression: 90 });
+  assert.deepEqual(images[0].request, { model: 'image-id', prompt: 'Paint a cat.', n: 1, size: 'auto' });
   assert.equal(requests.length, 4);
   const results = requests[2].input.filter(item => item.type === 'function_call_output').map(item => JSON.parse(item.output));
   assert.deepEqual(results.map(result => result.ok), [true, false]);
@@ -263,6 +293,8 @@ test('edit tool resolves ordered conversation IDs without read_image and uploads
   assert.equal(headers.Authorization, 'Bearer art-key');
   assert.equal(body.get('model'), 'image-id');
   assert.equal(body.get('prompt'), 'Paint a cat.');
+  assert.equal(body.has('output_format'), false);
+  assert.equal(body.has('output_compression'), false);
   const files = body.getAll('image[]');
   assert.deepEqual(await Promise.all(files.map(async file => Buffer.from(await file.arrayBuffer()))), [second, bytes]);
   assert.ok(!JSON.stringify(requests).includes(png));
@@ -413,9 +445,33 @@ test('image CLI uses the configured alias, generates first, and edits the saved 
   assert.equal(form.get('size'), '1536x1024');
   assert.equal(form.get('model'), 'image-id');
   assert.equal(form.get('prompt'), 'color it blue');
+  assert.equal(form.get('output_format'), 'png');
+  assert.equal(form.has('output_compression'), false);
   assert.equal(form.get('image').type, 'image/png');
   assert.deepEqual(Buffer.from(await form.get('image').arrayBuffer()), await fs.readFile(source));
   assert.deepEqual(await fs.readFile(output), bytes);
+});
+
+test('image CLI accepts PNG for a JPEG preference and protects alternate filenames', async t => {
+  const { dir, args } = await fixture(t);
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (_, options) => {
+    requests.push(options.body);
+    return imageResponse();
+  });
+  const flags = [...args, '--output', path.join(dir, 'sample.jpeg')];
+  await runTestImageEdit(flags);
+  assert.equal(JSON.parse(requests[0]).output_format, 'jpeg');
+  assert.equal(requests[1].get('image').type, 'image/png');
+  assert.equal(requests[1].get('output_format'), 'jpeg');
+  assert.equal(requests[1].get('output_compression'), '90');
+  assert.deepEqual((await fs.readdir(dir)).sort(), ['sample-source.png', 'sample.png']);
+  assert.deepEqual(await fs.readFile(path.join(dir, 'sample-source.png')), bytes);
+  const alternate = path.join(dir, 'sample.png');
+  assert.deepEqual(await fs.readFile(alternate), bytes);
+  await fs.writeFile(alternate, 'keep');
+  await assert.rejects(runTestImageGen([...flags, '--force']), { code: 'EEXIST' });
+  assert.equal(await fs.readFile(alternate, 'utf8'), 'keep');
 });
 
 test('image CLI defaults dimensions independently and checks sizes before editing', async t => {

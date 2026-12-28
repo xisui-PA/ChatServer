@@ -8,7 +8,7 @@ import { parseModelReference } from './models/reference';
 import { parseLocalTools } from './tools/registry';
 import { ApiToolDefinition, ApiToolSpec, LocalToolSpec } from './tools/interface';
 import { parseApiTools } from './tools/api';
-import { parseImageDimension, parseMaxImageEditRefs } from './models/image-generation';
+import { parseImageDimension, parseMaxImageEditRefs, parsePreferredImageFormat } from './models/image-generation';
 import { parseImageGenLimits } from './models/image-generation-quota';
 import { isNumber, isRecord, isString } from './type-guards';
 
@@ -79,6 +79,8 @@ export interface ImageGenSpec {
   model: string;
   /** Maximum input images per edit. Zero disables editing, omission leaves it unlimited. */
   maxEditRefs?: number;
+  /** Output preference for generation and edits. Omit to use the provider default. */
+  preferredFormat?: 'png' | 'jpeg';
 }
 
 /**
@@ -395,10 +397,14 @@ function parseImageGenSpec(value: unknown, where: string): ImageGenSpec {
   if (!isRecord(value) || value.type !== 'model') {
     throw new ConfigError(`${where} must be an object with type "model".`);
   }
-  warnUnknownKeys(value, ['type', 'model', 'maxEditRefs'], where);
+  warnUnknownKeys(value, ['type', 'model', 'maxEditRefs', 'preferredFormat'], where);
   const model = modelReference(value.model, `${where}.model`);
   try {
-    return { type: 'model', model, maxEditRefs: parseMaxImageEditRefs(value.maxEditRefs) };
+    return {
+      type: 'model', model,
+      maxEditRefs: parseMaxImageEditRefs(value.maxEditRefs),
+      preferredFormat: parsePreferredImageFormat(value.preferredFormat)
+    };
   } catch (error) {
     throw new ConfigError(`${where}.${(error as Error).message}`);
   }

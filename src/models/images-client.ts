@@ -10,7 +10,8 @@ export interface ImageInput {
   prompt: string;
   references: readonly ImageFile[];
   sizeLimit: string;
-  format: 'png' | 'jpeg';
+  /** Optional request preference. Always validate the actual returned bytes. */
+  format?: 'png' | 'jpeg';
 }
 
 export interface ImageModel {
@@ -72,7 +73,8 @@ export async function createImage(request: ImageRequest): Promise<ImageFile> {
   const endpoint = editing ? 'images/edits' : 'images/generations';
   const url = `${request.baseUrl.replace(/\/+$/, '')}/${endpoint}`;
   const fields = {
-    model: request.model, prompt: request.prompt, n: 1, size: request.size ?? 'auto', output_format: request.format,
+    model: request.model, prompt: request.prompt, n: 1, size: request.size ?? 'auto',
+    ...(request.format === undefined ? {} : { output_format: request.format }),
     ...(request.format === 'jpeg' ? { output_compression: 90 } : {})
   };
   const headers: Record<string, string> = { Authorization: `Bearer ${request.apiKey}` };

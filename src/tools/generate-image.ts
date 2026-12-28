@@ -97,7 +97,9 @@ export class GenerateImageTool implements Tool {
     }
     try {
       log?.step('provider');
-      const image = await this.model.generateImage({ prompt, references, sizeLimit: this.policy.size, format: 'jpeg', log }, signal);
+      const image = await this.model.generateImage({
+        prompt, references, sizeLimit: this.policy.size, format: this.policy.preferredFormat, log
+      }, signal);
       await reservation.finish(1);
       return new GeneratedImageResult(image);
     } catch (error) {

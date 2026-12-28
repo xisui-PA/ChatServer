@@ -154,6 +154,11 @@
           "minimum": 0,
           "maximum": 9007199254740991,
           "description": "Maximum reference images per local edit, including the image being edited. Zero disables editing. Omit for no application limit."
+        },
+        "preferredFormat": {
+          "type": "string",
+          "enum": ["png", "jpeg"],
+          "description": "Preferred output for generation and edits. JPEG requests use compression 90. Omit to use the provider default. Both PNG and JPEG results are accepted."
         }
       }
     },

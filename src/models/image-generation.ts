@@ -39,6 +39,14 @@ export function parseMaxImageEditRefs(value: unknown): number | undefined {
   return value;
 }
 
+/** Validate the request preference independently of the returned image format. */
+export function parsePreferredImageFormat(value: unknown): ImageGenSpec['preferredFormat'] {
+  if (value !== undefined && value !== 'png' && value !== 'jpeg') {
+    throw new Error('preferredFormat must be "png" or "jpeg".');
+  }
+  return value;
+}
+
 /** Chat image model and shared messager limits. */
 export interface ImageGenerationSettings {
   imageGen?: ImageGenSpec;
@@ -119,6 +127,7 @@ export class ImageGenerationPolicy {
   public readonly enabled: boolean;
   public readonly model?: string;
   public readonly maxEditRefs?: number;
+  public readonly preferredFormat?: ImageGenSpec['preferredFormat'];
   /** Maximum width and height for the prompt and returned image validation. */
   public readonly size: string;
   private readonly quota: ImageGenerationQuota;
@@ -136,6 +145,7 @@ export class ImageGenerationPolicy {
     this.size = `${width}x${height}`;
     this.model = settings.imageGen?.model;
     this.maxEditRefs = parseMaxImageEditRefs(settings.imageGen?.maxEditRefs);
+    this.preferredFormat = parsePreferredImageFormat(settings.imageGen?.preferredFormat);
     this.quota = new ImageGenerationQuota(settings.dailyImageGenLimit, settings.weeklyImageGenLimit, usageFile);
     this.enabled = supportsImageGeneration(settings, apiTools);
   }

@@ -25,7 +25,9 @@ Options:
   --length <pixels>    Requested image height (default: ${DEFAULT_DIMENSION})
   --prompt <text>      Generation prompt (default: "${DEFAULT_PROMPT}")
 ${edit ? `  --edit-prompt <text> Edit instructions (default: "${DEFAULT_EDIT}")\n` : ''}  --output <path>      PNG or JPEG file (default: image-${edit ? 'edit' : 'gen'}-test.png)
-  --force              Overwrite existing output files
+                       The extension sets the preferred request format.
+                       The saved extension follows the returned image format.
+  --force              Overwrite existing files at the requested paths
   --timeout <ms>       Per-request timeout (default: provider setting or ${DEFAULT_MODEL_TIMEOUT_MS})
   --config_dir <dir>   Config folder
   -h, --help           Show this help
@@ -79,11 +81,10 @@ async function testImage(argv: string[], edit: boolean): Promise<void> {
       console.error(`[models] Image request failed after ${Math.round(performance.now() - started)} ms (configured timeout ${endpoint.timeoutMs} ms).`);
       throw error;
     }
-    if (image.mimeType !== `image/${format}`) {
-      throw new CliError(`Provider returned ${image.mimeType} for a requested ${format} file.`);
-    }
-    await fs.writeFile(file, image.data, { flag: force ? 'w' : 'wx', mode: 0o600 });
-    console.log(`Saved image to ${file} (${image.data.byteLength} bytes).`);
+    const destination = image.mimeType === `image/${format}` ? file : file.slice(0, -ext.length) + path.extname(image.filename);
+    // A provider-selected extension can point to an unrelated file, even with --force.
+    await fs.writeFile(destination, image.data, { flag: force && destination === file ? 'w' : 'wx', mode: 0o600 });
+    console.log(`Saved image to ${destination} (${image.data.byteLength} bytes).`);
     return image;
   };
 

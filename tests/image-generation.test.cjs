@@ -9,6 +9,7 @@ const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { loadConfig } = require('../src/config');
 const { ImageGenerationPolicy, generatedImages } = require('../src/models/image-generation');
+const { createImage } = require('../src/models/images-client');
 const { ModelRegistry } = require('../src/models/runtime');
 const modelStore = require('../src/models/model-store');
 const credentials = require('../src/models/credentials');
@@ -423,6 +424,15 @@ test('PNG validation bounds inflation and checks scanline lengths, filters and i
   header.writeUInt32BE(16384, 0);
   header.writeUInt32BE(16384, 4);
   assert.throws(() => decode(header, valid), /decompressed size limit/);
+});
+
+test('dedicated generation and edits accept JPEG bytes even with a PNG preference', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [{ b64_json: jpeg.toString('base64') }] }));
+  for (const references of [[], [image]]) {
+    const result = await createImage({ baseUrl: 'http://fixture', model: 'id', apiKey: 'key',
+      prompt: 'Paint a cat.', format: 'png', sizeLimit: '1024x1024', references });
+    assert.deepEqual(result, jpegImage);
+  }
 });
 
 test('JPEG dimensions come from the frame header and invalid or unsupported results are rejected', () => {

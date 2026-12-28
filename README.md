@@ -264,6 +264,7 @@ Each `chats` entry has a `messager` and optional `filters`:
 | `tts` | Optional `{ "type": "model", "model": "provider/model-id", "options": { ... } }` for explicitly requested voice replies |
 | `imageGen` | Optional dedicated model for the local `image_generation` tool. Requires `type: "model"` and a `model` reference from `models.json`. Takes precedence over hosted generation. |
 | `imageGen.maxEditRefs` | Maximum number of reference images per local edit, including the image being edited. Set to `0` for generation only. Omit for no application limit. |
+| `imageGen.preferredFormat` | Optional `"png"` or `"jpeg"` preference for dedicated generation and editing. Omit to use the provider's default. |
 
 The former `messager.tools` field has been replaced by `messager.localTools`;
 rename it in existing configurations. The old field is rejected with a migration
@@ -323,7 +324,8 @@ permits two images per edit and up to 70 generated or edited images per week.
   "imageGen": {
     "type": "model",
     "model": "art/your-image-model-id",
-    "maxEditRefs": 2
+    "maxEditRefs": 2,
+    "preferredFormat": "png"
   }
 }
 ```
@@ -396,8 +398,15 @@ both limits. Smaller images are welcome. A concrete `size` in `apiTools`
 takes precedence if it fits within both limits. Oversized settings fall
 back to `auto`.
 
-ChatServer requests JPEG with `output_compression` set to 90. An explicit PNG
+For a dedicated model, `imageGen.preferredFormat` applies to both generation
+and editing. With `"jpeg"`, ChatServer requests JPEG with `output_compression`
+set to 90. With `"png"`, it requests PNG and omits compression. If you omit
+the setting, ChatServer leaves both `output_format` and `output_compression`
+out of the request.
+
+Hosted generation still prefers JPEG with compression 90. An explicit PNG
 format or transparent background in the hosted tool requests PNG instead.
+
 ChatServer accepts JPEG and PNG results and checks the actual bytes against
 both dimension limits and the 5 MiB limit per image. JPEGs must include a
 frame header, nonempty scan data and an end marker. PNGs must have a complete
@@ -684,7 +693,12 @@ results that exceed either requested dimension.
 Both prompts are optional. The edit example saves `edited-source.png` before
 uploading it and writes the result to `edited.png`. With no `--output`, the
 commands use `image-gen-test.png` and `image-edit-test.png` respectively.
-Choose a `.jpg` or `.jpeg` extension for JPEG. Use `--force` to overwrite files.
+The testers use the output extension as the preference for both generation
+and editing. Choose `.png` for PNG or `.jpg` or `.jpeg` for JPEG.
+Both commands accept PNG and JPEG and print
+the saved paths. If the returned format differs, the tester adjusts the
+extension to `.png` or `.jpg`. `--force` only overwrites files at the original
+paths, never at a path chosen by changing the extension.
 Both commands accept `--config_dir` and a per-request `--timeout` in milliseconds.
 These tests bypass messager quotas and send no chat messages. The provider may
 bill one request for generation and two for the edit test.
