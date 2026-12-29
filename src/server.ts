@@ -15,7 +15,7 @@ import { ChatServerOptions } from './config';
 import { evaluateFilters, FilterAdapter, FilterOutcome } from './filters/interface';
 import { redactIgnoredMetadata, redactIgnoredQuote } from './filters/ignore-sender';
 import { createFilter } from './filters/registry';
-import { ConversationMessage, ImageFile, IncomingMessage, MessagerAdapter, OutgoingMessage } from './messagers/interface';
+import { ConversationMessage, ImageFile, IncomingMessage, MessagerAdapter, OutgoingMessage, snapshotSources } from './messagers/interface';
 import { createMessager } from './messagers/registry';
 import { Replier } from './repliers/interface';
 import { ModelReplier } from './repliers/model';
@@ -81,6 +81,8 @@ interface ConversationState {
   latest: IncomingMessage;
   messages: { revision: number; message: ConversationMessage }[];
   revision: number;
+  /** Last revision explicitly denied by a filter, still buffered as context. */
+  ignoredThrough: number;
   processing: boolean;
   hasPendingMessages: boolean;
   statusRequest?: IncomingMessage;
@@ -424,7 +426,7 @@ export class ChatServer {
         ? [chat.messager.name, chat.name, thread]
         : [chat.messager.name, identity.account, identity.username, thread]);
       conversation = {
-        chat, memoryKey, latest: message, messages: [], revision: 0,
+        chat, memoryKey, latest: message, messages: [], revision: 0, ignoredThrough: 0,
         processing: false, hasPendingMessages: false, selfRevision: 0, retryAttempts: 0
       };
       this.conversations.set(key, conversation);
@@ -528,27 +530,32 @@ export class ChatServer {
         } else {
           conversation.hasPendingMessages = false;
           const selfRevision = conversation.selfRevision;
-          let messages = conversation.messages.map((entry) => entry.message);
+          const ignored = new Set(conversation.messages.filter(entry => entry.revision <= conversation.ignoredThrough)
+            .map(entry => entry.message));
+          let selected = conversation.messages.map(entry => entry.message);
           const ignoredSenderIds = new Set<string>();
           // Exclusions apply before all decision filters, regardless of their order.
           try {
-            messages = await this.selectMessages(conversation.chat, messages,
+            selected = await this.selectMessages(conversation.chat, selected,
               conversation.latest.channel ?? conversation.latest.senderId, ignoredSenderIds);
           } catch (error) {
             this.filterFailures += 1;
             throw error;
           }
-          const retained = new Set(messages);
+          const retained = new Set(selected);
           conversation.messages = conversation.messages.filter((entry) => entry.revision > revision || retained.has(entry.message));
-          if (ignoredSenderIds.size) {
-            messages = messages.map(message => redactIgnoredQuote(message, ignoredSenderIds));
-          }
-          if (conversation.chat.stt !== undefined) {
-            trace?.('checking voice input');
-            messages = await conversation.chat.stt.transcribe(messages, this.shutdown.signal);
-          } else {
-            messages = messages.filter((source) => source.audio === undefined);
-          }
+          // Split before redaction or transcription can replace or drop a source.
+          const prepare = async (sources: ConversationMessage[]) => {
+            if (ignoredSenderIds.size) {
+              sources = sources.map(message => redactIgnoredQuote(message, ignoredSenderIds));
+            }
+            if (conversation.chat.stt !== undefined) {
+              trace?.('checking voice input');
+              return conversation.chat.stt.transcribe(sources, this.shutdown.signal);
+            }
+            return sources.filter(source => source.audio === undefined);
+          };
+          const messages = await prepare(selected.filter(source => !ignored.has(source)));
           const latestIncoming = [...messages].reverse().find((source) => !source.isSelf);
           if (latestIncoming === undefined) {
             trace?.('no incoming messages after selection');
@@ -560,9 +567,10 @@ export class ChatServer {
             metadata: redactIgnoredMetadata(conversation.latest.metadata, ignoredSenderIds, conversation.latest.senderId),
             text: messages.map((message) =>
               `${message.timestamp ?? ''} ${message.senderId}: ${message.text}`.trim()).join('\n'),
-            messages
+            messages,
+            ignoredMessages: ignored.size ? await prepare(selected.filter(source => ignored.has(source))) : undefined
           };
-          if (await this.handleMessage(conversation, snapshot, selfRevision, ignoredSenderIds)) {
+          if (await this.handleMessage(conversation, snapshot, selfRevision, ignoredSenderIds, revision)) {
             // Preserve arrivals during generation/delivery for the next turn.
             conversation.messages = conversation.messages.filter((entry) => entry.revision > revision);
           }
@@ -586,7 +594,7 @@ export class ChatServer {
         }
       } finally {
         conversation.processing = false;
-        if (!conversation.messages.some((entry) => !entry.message.isSelf)) {
+        if (!conversation.messages.some(entry => entry.revision > conversation.ignoredThrough && !entry.message.isSelf)) {
           conversation.hasPendingMessages = false;
           clearTimeout(conversation.retryTimer);
           conversation.retryTimer = undefined;
@@ -625,13 +633,13 @@ export class ChatServer {
 
   /** Returns true when a snapshot is consumed by successful delivery or replier silence. */
   private async handleMessage(conversation: ConversationState, message: IncomingMessage, selfRevision: number,
-    ignoredSenderIds: ReadonlySet<string> = new Set()): Promise<boolean> {
+    ignoredSenderIds: ReadonlySet<string> = new Set(), revision = conversation.revision): Promise<boolean> {
     const { chat, memoryKey } = conversation;
     if (this.closed) {
       return false;
     }
     console.log(`[chat:${chat.name}] processing ${message.messages?.length ?? 1} message(s) in ${message.channel ?? message.senderId}`);
-    chat.trace?.(`processing ${traceMessages(message.messages ?? [message])}`);
+    chat.trace?.(`processing ${traceMessages(snapshotSources(message))}`);
     // Loading, updating notes and recording delivery share a single compaction attempt per turn.
     const { compactMemory } = chat;
     let compact: MemoryCompactor | undefined = compactMemory && ((older, budget) => {
@@ -663,7 +671,7 @@ export class ChatServer {
       onGeneratedImages: cacheGeneratedImages
     };
     if (message.videoAccess) {
-      for (const source of message.messages ?? [message]) {
+      for (const source of snapshotSources(message)) {
         if (source.video) {
           try {
             await message.videoAccess.remember(source);
@@ -693,6 +701,8 @@ export class ChatServer {
         throw evaluation.error;
       }
       if (evaluation.outcome === FilterOutcome.Denied) {
+        // Arrivals while this snapshot was being evaluated belong to the next decision.
+        conversation.ignoredThrough = revision;
         chat.trace?.('filter denied reply, retaining context for the next turn');
         const reason = evaluation.decidedBy ? ` by filter "${evaluation.decidedBy}"` : '';
         console.log(`[chat:${chat.name}] reply denied${reason} in ${message.channel ?? message.senderId}, keeping ${message.messages?.length ?? 1} message(s) for context`);
@@ -724,7 +734,7 @@ export class ChatServer {
       return false;
     }
     try {
-      const sources = [...(message.messages ?? [message])];
+      const sources = [...snapshotSources(message)];
       // Retrieved images retain their original provenance when generating new notes.
       try {
         for (const image of await message.imageAccess?.list() ?? []) {

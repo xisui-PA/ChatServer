@@ -262,6 +262,22 @@ test('filters sharing the reply model receive neither local nor hosted tools', a
   assert.deepEqual(f.requests[1].reasoning, { effort: 'none' });
 });
 
+test('filter requests end with the accepted outcomes after default or custom criteria', async t => {
+  const f = await fixture(t, () => ({ output: [textItem('optional')] }));
+  const defaults = require('../schemas/config.schema.json').definitions.modelFilter.properties.options.properties.instructions.default;
+  assert.match(defaults, /Otherwise choose optional/);
+  const custom = 'Allow questions, otherwise abstain. Explain your decision in JSON.';
+  for (const criteria of [undefined, custom]) {
+    assert.equal(await new ModelFilter(f.model, criteria).shouldReply(message), FilterOutcome.Optional);
+    const { instructions } = f.requests.at(-1);
+    const [context, format] = instructions.split('Your final output');
+    assert.ok(context.includes(criteria ?? defaults));
+    assert.match(context, /optional to abstain/);
+    assert.match(format, /exactly one lowercase word/);
+    assert.deepEqual(format.split('\n').slice(1), Object.values(FilterOutcome));
+  }
+});
+
 test('citation links survive local truncation and excessively long citations stop delivery', async () => {
   const makeReplier = (url) => new ModelReplier({ generate: async (_input, _instructions, _signal, options) => {
     options.onCitations([{ url }]);

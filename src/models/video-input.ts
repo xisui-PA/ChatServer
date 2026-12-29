@@ -1,6 +1,6 @@
 import { CachedImage } from '../conversations/image-store';
 import { MAX_VIDEO_FRAMES_PER_MINUTE, MEMORY_RETENTION_MS } from '../limit';
-import { ConversationMessage, IncomingMessage, IncomingVideo, VideoLoadResult } from '../messagers/interface';
+import { ConversationMessage, IncomingMessage, IncomingVideo, snapshotSources, VideoLoadResult } from '../messagers/interface';
 import { loadVideoFrames, validateVideoFrameRate, validateVideoTimestamp, VideoFrameOptions, videoFrameId, videoFrameTimestamps, VideoVisualBounds } from './video-frames';
 import { videoFrameCost, videoTokenBudget } from './video-budget';
 import type { VideoTranscript } from './video-transcript';
@@ -43,7 +43,7 @@ export async function resolveVideoSource(message: IncomingMessage, videoId: stri
   let source = resolved.get(videoId);
   if (!source) {
     source = (async () => {
-      const current = (message.messages ?? [message]).find((source) => source.video?.id === videoId);
+      const current = snapshotSources(message).find((source) => source.video?.id === videoId);
       if (!message.videoAccess) {
         return current?.video ? { source: { ...current, video: sharedVideo(current.video) } } : undefined;
       }

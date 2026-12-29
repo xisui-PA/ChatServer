@@ -134,7 +134,7 @@ visible character of each message in the same order as the labels, for example
 | `frames=0` | Stream traffic with no complete event, such as a heartbeat or part of a frame. |
 | `checkpoint` | The adapter finished handling or skipping this event. Queued work can still be pending. |
 | `waiting for reply slot` | The shared worker is waiting the indicated `waitMs`. Other conversations can also be ahead in the queue. |
-| `outcome=denied` | The filter declined a reply. The next turn can include the retained messages. |
+| `outcome=denied` | The filter declined a reply. Later turns can use these messages as context only. |
 | `replier decision=silent` | The replier processed the snapshot and chose to stay silent. Those messages leave the buffer. |
 
 The file includes these one-character previews and activity timestamps. It omits
@@ -593,7 +593,7 @@ For example, replace the quick start's empty `filters` with:
   {
     "type": "model",
     "model": "local/your-model-id",
-    "options": { "instructions": "Allow questions; deny advertisements; otherwise abstain." }
+    "options": { "instructions": "Choose allowed for questions, denied for advertisements, and optional otherwise." }
   }
 ]
 ```
@@ -612,8 +612,10 @@ legacy images missing the posting identity and videos with truncated sender
 IDs stay hidden until the original message restores the missing information.
 Filtering does not delete cached media or extend its lifetime.
 
-Model filters return `allowed`, `denied`, or `optional`. The first decisive result
-wins; if all abstain, the replier decides. Errors fail closed. Filter models have
+Use `options.instructions` for decision criteria only. ChatServer asks for one
+lowercase word. `allowed` requires a reply, `denied` blocks it, and `optional`
+passes the decision to the next filter or the replier. Invalid output fails
+closed. Filter models have
 thinking disabled (`reasoning.effort: none`); choose a provider that supports that
 setting. With visual lookup enabled for the pipeline, model filters can use
 `read_image` and, for retained videos, `read_video`; they receive no other local or hosted tools.
@@ -1023,8 +1025,11 @@ Omitting `tts` keeps replies in text. Restart after configuration changes.
 
 - **Queue:** One FIFO entry per conversation. Each turn uses messages since the last
   successful reply or replier decision to stay silent, capped at the latest 30 source
-  messages. Filter denials retain messages for later turns. New arrivals update
-  pending context. Processing and sending are sequential, paced at 30–120 seconds.
+  messages. After a filter denies a snapshot, later prompts show those messages
+  separately in `ignoredMessages`. Filters and the replier can use them to understand
+  follow-ups, but only requests in `messages` are eligible for a reply or native
+  quote. Messages arriving during filtering stay eligible for the next turn.
+  Processing and sending are sequential, paced at 30–120 seconds.
 - **Event stream:** `start` performs one
   `GET /v1/accounts/{account}/threads?limit=1` lookup and keeps only its
   `asOfEventCursor`; the returned threads are not paged and no message history is

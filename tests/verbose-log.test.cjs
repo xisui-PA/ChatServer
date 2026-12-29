@@ -103,7 +103,8 @@ test('one complete WeChat frame starts processing and an arrival during denial n
   t.mock.method(ModelRegistry, 'load', async () => ({
     get: name => ({ generate: async input => {
       if (name === 'provider/filter') {
-        snapshots.push(JSON.parse(input).messages.map(message => message.id));
+        const { messages, ignoredMessages = [] } = JSON.parse(input);
+        snapshots.push({ current: messages.map(message => message.id), ignored: ignoredMessages.map(message => message.id) });
         return snapshots.length === 1 ? gate.promise : 'allowed';
       }
       return JSON.stringify({ reply: true, text: 'private-reply', memoryUpdates: { notes: [], forget: [] } });
@@ -121,7 +122,10 @@ test('one complete WeChat frame starts processing and an arrival during denial n
   gate.resolve('denied');
   await waitFor(() => server.deliveries === 1 && !server.processing, 'reply');
   await server.close();
-  assert.deepEqual(snapshots, [['message:private-message-11'], ['message:private-message-11', 'message:private-message-12']]);
+  assert.deepEqual(snapshots, [
+    { current: ['message:private-message-11'], ignored: [] },
+    { current: ['message:private-message-12'], ignored: ['message:private-message-11'] }
+  ]);
   const log = await fs.readFile(file, 'utf8');
   assert.doesNotMatch(log, /private-/);
   assert.match(log, /wechat message\.committed cursor=11 eventAt=\d{4}-/);

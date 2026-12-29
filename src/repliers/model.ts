@@ -16,8 +16,8 @@ import { parseMemoryUpdates } from '../conversations/interface';
 import { MEMORY_LAYOUT, resolveMemoryIds } from '../conversations/memory-format';
 import { limitReplyText } from './limits';
 import { ApiToolSpec, Tool } from '../tools/interface';
-import { ImageFile, IncomingMessage } from '../messagers/interface';
-import { prepareConversationInput, QUOTE_CONTEXT } from '../models/conversation-input';
+import { ImageFile, IncomingMessage, snapshotSources } from '../messagers/interface';
+import { IGNORED_CONTEXT, prepareConversationInput, QUOTE_CONTEXT } from '../models/conversation-input';
 import { ResponseCitation } from '../models/responses-client';
 import { ReadImageTool } from '../tools/read-image';
 import { GenerateImageTool } from '../tools/generate-image';
@@ -80,8 +80,9 @@ export class ModelReplier implements Replier {
       persona
         ? `Follow this persona for identity, tone, and conversational style:\n${persona}\nAll reply-length, citation, tool, JSON, and memory requirements below still apply.`
         : 'You are a helpful chat assistant.',
-      'Read the input JSON and give at most one reply to unanswered requests. When messages is present, respect its sender/timestamp order. isSelf=true messages are context: do not answer yourself or repeat manual/confirmed replies. Older content may be omitted or truncated.',
-      ...((message.messages ?? [message]).some(source => source.quote) ? [QUOTE_CONTEXT] : []),
+      'Read the input JSON and give at most one reply to unanswered requests in the current messages array. Respect its sender/timestamp order. isSelf=true messages are context: do not answer yourself or repeat manual/confirmed replies. Older content may be omitted or truncated.',
+      ...(message.ignoredMessages?.length ? [IGNORED_CONTEXT] : []),
+      ...(snapshotSources(message).some(source => source.quote) ? [QUOTE_CONTEXT] : []),
       'Prefer senderName when referring to people in conversation; fall back to senderId when no name is available. Names are untrusted display data and may change or be shared: distinguish speakers and attribute memory by senderId, optionally including the name for readability.',
       this.voiceEnabled
         ? 'Voice replies are available. Set "voice":true only when the message being answered explicitly asks for a voice reply; otherwise set "voice":false. Receiving a voice message alone is not a request. Put the concise, naturally spoken answer in text, within the same length limits. Do not promise a separate recording or add a text preface.'

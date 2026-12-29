@@ -100,6 +100,20 @@ test('a WeChat quote passes through the queue and both models, then quotes the c
   assert.deepEqual(sends, [{ threadId, text: 'Friday works.', quote: { messageId: 'comment', serverId } }]);
 });
 
+test('a denied message remains visible but cannot be selected for a native quote', async t => {
+  const { receive } = fixture(t);
+  const earlier = await receive('earlier');
+  const current = await receive('current');
+  const replier = new ModelReplier({ generate: async input => {
+    const { messages, ignoredMessages } = JSON.parse(input);
+    assert.equal(messages[0].canQuote, true);
+    assert.equal(ignoredMessages[0].canQuote, undefined);
+    return answer('message:earlier');
+  } });
+  const { reply } = await replier.replyTo({ ...current, ignoredMessages: earlier.messages }, 'allowed');
+  assert.equal(reply.quoteMessageId, undefined);
+});
+
 test('other app cards stay excluded and absent or recalled excerpts never expose content', async t => {
   const { receive, received } = fixture(t);
   await receive('link', { appMessageType: 5 });
@@ -241,8 +255,8 @@ test('reloading ignored senders blocks cached quoted images by ID and in listing
   await server.videos.forConversation(memoryKey).remember({ id: 'm', senderId: 'bob', video: { id: 'video:bob' } });
   ignored.add('bob');
   const second = await turn(await receive('followup', { type: 1, quote: null }));
-  assert.equal(second.input.messages[0].quote, undefined);
-  assert.equal(second.input.messages[0].images, undefined);
+  assert.equal(second.input.ignoredMessages[0].quote, undefined);
+  assert.equal(second.input.ignoredMessages[0].images, undefined);
   assert.deepEqual(second.input.cachedImages.map(item => item.id), ['image:other']);
   assert.equal(second.input.cachedVideos, undefined);
   await assert.rejects(second.read.execute(args), /unavailable/);
@@ -254,6 +268,7 @@ test('reloading ignored senders blocks cached quoted images by ID and in listing
   ignored.add('alice');
   const fourth = await turn(await receive('another', { type: 1, senderId: 'carol', quote: null }));
   assert.deepEqual(fourth.input.messages.map(message => message.senderId), ['carol']);
+  assert.equal(fourth.input.ignoredMessages, undefined);
   assert.deepEqual(fourth.input.cachedImages.map(image => image.id), ['image:other']);
   await assert.rejects(fourth.read.execute(args), /unavailable/);
   assert.equal(turns.length, 4);

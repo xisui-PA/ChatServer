@@ -451,8 +451,8 @@
           "properties": {
             "instructions": {
               "type": "string",
-              "description": "Decision criteria for the filter model. Thinking is disabled for filter calls.",
-              "default": "Allow messages that would benefit from an assistant response. Otherwise abstain."
+              "description": "Decision criteria only. ChatServer specifies the output format (allowed, denied, or optional) and disables thinking for filter calls.",
+              "default": "Choose allowed if an assistant response would be useful. Otherwise choose optional."
             }
           }
         }
