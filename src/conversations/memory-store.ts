@@ -198,6 +198,14 @@ export class ConversationMemoryStore {
     await this.operations;
   }
 
+  /** Fit a read-only view for summaries without compacting or rewriting the conversation. */
+  public snapshot(key: string, tokenLimit = this.limits.memoryTokenLimit): Promise<ConversationMemory> {
+    return this.run(async () => {
+      const memory = await this.read(this.filePath(key));
+      return prune(memory, Date.now(), this.limits.mode === 'low', tokenLimit);
+    });
+  }
+
   /** Loads and prunes context before any model can see it. */
   public load(key: string, tokenLimit = this.limits.memoryTokenLimit, compact?: MemoryCompactor): Promise<ConversationMemory> {
     return this.run(async () => {

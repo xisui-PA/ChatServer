@@ -1,12 +1,16 @@
 import { ContextLimits, resolveContextLimits } from './context-limits';
 import {
+  COMMAND_DELAY_MS,
+  COMMAND_ECHO_CLOCK_SKEW_MS,
+  MAX_COMMAND_ECHOES,
   MAX_MESSAGES_PER_SNAPSHOT,
   MAX_PENDING_MEDIA_RETRIES,
   MAX_REPLY_DELAY_MS,
   MIN_MEMORY_TOKEN_LIMIT,
   MEMORY_RETENTION_MS,
   MIN_REPLY_DELAY_MS,
-  PENDING_MEDIA_RETRY_DELAY_MS
+  PENDING_MEDIA_RETRY_DELAY_MS,
+  SUMMARY_COOLDOWN_MS
 } from './limit';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -15,9 +19,8 @@ import { ChatServerOptions, MessagerTask, taskSchedule } from './config';
 import { evaluateFilters, FilterAdapter, FilterOutcome } from './filters/interface';
 import { redactIgnoredMetadata, redactIgnoredQuote } from './filters/ignore-sender';
 import { createFilter } from './filters/registry';
-import { ConversationMessage, ImageFile, IncomingMessage, MessagerAdapter, OutgoingMessage, snapshotSources } from './messagers/interface';
+import { ConversationMessage, ImageFile, IncomingMessage, MessagerAdapter, OutgoingMessage, snapshotSources, UnconfirmedDeliveryError } from './messagers/interface';
 import { createMessager } from './messagers/registry';
-import { Replier } from './repliers/interface';
 import { ModelReplier } from './repliers/model';
 import { ModelRegistry } from './models/runtime';
 import { withImageEditAccess } from './models/conversation-input';
@@ -63,7 +66,7 @@ interface ResolvedChat {
   mainAccount?: string;
   messager: MessagerAdapter;
   filters: readonly FilterAdapter[];
-  replier: Replier;
+  replier: ModelReplier;
   replierModel: string;
   memoryTokenLimit: number;
   compactMemory?: MemoryCompactor;
@@ -88,10 +91,30 @@ interface ConversationState {
   ignoredThrough: number;
   processing: boolean;
   hasPendingMessages: boolean;
-  statusRequest?: IncomingMessage;
   selfRevision: number;
   retryAttempts: number;
   retryTimer?: ReturnType<typeof setTimeout>;
+}
+
+type CommandRequest = IncomingMessage & { command: NonNullable<IncomingMessage['command']>; channel: string };
+
+interface CommandState {
+  timer: ReturnType<typeof setTimeout>;
+  expiresAt: number;
+  running?: Promise<void>;
+}
+
+interface CommandEcho {
+  fingerprint: string;
+  startedAt: number;
+  finishedAt?: number;
+  match?: EchoTime;
+  stopWatching?: () => void;
+}
+
+interface EchoTime {
+  createdAt: number;
+  receivedAt: number;
 }
 
 /** A manual/self reply arrived after the snapshot was taken. */
@@ -133,6 +156,56 @@ function conversationKey(chat: ResolvedChat, thread: string, identity?: WechatId
     : [chat.name, identity.account, identity.username, thread]);
 }
 
+function conversationKeys(chat: ResolvedChat, message: IncomingMessage) {
+  const identity = wechatIdentity(message);
+  const thread = message.channel ?? message.senderId;
+  const sourceKey = conversationKey(chat, thread, identity);
+  const memoryKey = JSON.stringify(identity === undefined
+    ? [chat.messager.name, chat.name, thread]
+    : [chat.messager.name, identity.account, identity.username, thread]);
+  return { sourceKey, memoryKey, thread };
+}
+
+function scopedDigest(memoryKey: string, value: string): string {
+  return createHash('sha256').update(memoryKey).update('\0').update(value).digest('hex');
+}
+
+function commandFingerprint(memoryKey: string, text: string): string {
+  return scopedDigest(memoryKey, text.trim().replace(/\r\n/g, '\n'));
+}
+
+function fitsCommandSend(send: CommandEcho, time: EchoTime): boolean {
+  return send.startedAt <= time.receivedAt &&
+    send.startedAt - time.createdAt <= COMMAND_ECHO_CLOCK_SKEW_MS &&
+    time.createdAt - (send.finishedAt ?? time.receivedAt) <= COMMAND_ECHO_CLOCK_SKEW_MS;
+}
+
+/** Find a one-to-one assignment even when identical replies replay out of order. */
+function matchCommandEcho(sends: CommandEcho[], incoming: EchoTime): boolean {
+  // Each occupied send adds its previous echo to the search. Only move earlier
+  // matches once we reach a free send, so a failed search changes nothing.
+  const paths = new Map<EchoTime, { send: CommandEcho; time: EchoTime } | undefined>([[incoming, undefined]]);
+  for (const time of paths.keys()) {
+    for (const send of sends) {
+      if (!fitsCommandSend(send, time)) {
+        continue;
+      }
+      if (send.match) {
+        if (!paths.has(send.match)) {
+          paths.set(send.match, { send, time });
+        }
+        continue;
+      }
+      send.match = time;
+      for (let move = paths.get(time); move; move = paths.get(move.time)) {
+        move.send.match = move.time;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 function logTask(chat: ResolvedChat, task: MessagerTask, event: 'run' | 'skipped', reason?: string): void {
   const detail = reason ? ` (${reason})` : '';
   console.log(`[chat:${chat.name}] task ${event} ${JSON.stringify(task.name)} in ${task.chatId}${detail}`);
@@ -146,6 +219,9 @@ export class ChatServer {
   private ingestion: Promise<void> = Promise.resolve();
   private readonly conversations = new Map<string, ConversationState>();
   private readonly lastActivity = new Map<string, number>();
+  private readonly commands = new Map<string, CommandState>();
+  private readonly commandEchoes = new Set<CommandEcho>();
+  private readonly matchedCommandIds = new Set<string>();
   private readonly pending = new Map<string, ConversationState>();
   private readonly limits: ContextLimits;
   private readonly memory: ConversationMemoryStore;
@@ -419,6 +495,19 @@ export class ChatServer {
   }
 
   private async stopChats(): Promise<void> {
+    const running: Promise<void>[] = [];
+    for (const command of this.commands.values()) {
+      clearTimeout(command.timer);
+      if (command.running) {
+        running.push(command.running);
+      }
+    }
+    await Promise.all(running);
+    this.commands.clear();
+    this.matchedCommandIds.clear();
+    for (const echo of this.commandEchoes) {
+      this.forgetCommandEcho(echo);
+    }
     for (const conversation of this.conversations.values()) {
       clearTimeout(conversation.retryTimer);
     }
@@ -459,14 +548,41 @@ export class ChatServer {
         this.recordActivity(chat, message, message.channel ?? message.senderId, Number.isFinite(time) ? Math.min(now, time) : now);
       }
     }
-    chat.trace?.(`received thread=${traceId(message.channel ?? message.senderId)} ${traceMessages(sources)}`);
-    let selected = sources.filter((source) => source.text.trim() !== '/status');
+    const { thread, memoryKey } = conversationKeys(chat, message);
+    chat.trace?.(`received thread=${traceId(thread)} ${traceMessages(sources)}`);
+    // Commands and their echoes stay out of reply decisions and the pending turn.
+    let selected: ConversationMessage[] = [];
+    for (const source of sources) {
+      const isSelf = source.isSelf ?? message.isSelf;
+      if (isSelf && this.consumeCommandEcho(memoryKey, source, message.timestamp)) {
+        continue;
+      }
+      const command = source.text.trim();
+      if (command !== '/status' && command !== '/sum') {
+        selected.push(source);
+        continue;
+      }
+      const allowed = command === '/sum'
+        ? !isSelf && source.senderId !== message.metadata?.wechatUsername &&
+          await this.canRequestSummary(chat, source, thread)
+        : !isSelf && chat.mainAccount !== undefined && source.senderId === chat.mainAccount &&
+          message.channel === chat.mainAccount;
+      if (this.closed) {
+        return;
+      }
+      const outcome = allowed ? this.scheduleCommand(chat, {
+        command, channel: thread, senderId: source.senderId, text: '', metadata: message.metadata
+      }, memoryKey) : 'ignored';
+      console.log(`[chat:${chat.name}] command ${command} from ${source.senderId} in ${thread} (${outcome})`);
+    }
+    if (!selected.length) {
+      return;
+    }
     try {
-      selected = await this.selectMessages(chat, selected, message.channel ?? message.senderId);
+      selected = await this.selectMessages(chat, selected, thread);
     } catch {
-      // Let the normal worker fail closed, report the error, and decide about retries.
       chat.trace?.('initial sender selection failed, retrying in worker');
-      this.enqueueMessage(chat, message);
+      this.enqueueMessage(chat, { ...message, messages: selected });
       return;
     }
     if (chat.stt === undefined) {
@@ -477,10 +593,18 @@ export class ChatServer {
         selected = selected.filter((source) => source.audio === undefined);
       }
     }
-    const retained = new Set(selected);
-    const messages = sources.filter((source) => source.text.trim() === '/status' || retained.has(source));
-    if (messages.length > 0) {
-      this.enqueueMessage(chat, { ...message, messages });
+    if (selected.length > 0) {
+      this.enqueueMessage(chat, { ...message, messages: selected });
+    }
+  }
+
+  /** Check sender exclusions only. A failed check must not route the command to the ordinary worker. */
+  private async canRequestSummary(chat: ResolvedChat, source: ConversationMessage, thread: string): Promise<boolean> {
+    try {
+      return (await this.selectMessages(chat, [source], thread)).includes(source);
+    } catch {
+      chat.trace?.('ignored /sum because sender selection failed');
+      return false;
     }
   }
 
@@ -511,17 +635,12 @@ export class ChatServer {
 
   /** Scheduled and inbound turns must agree on both the login and the destination. */
   private getConversation(chat: ResolvedChat, message: IncomingMessage, task?: { key: string; spec: MessagerTask }) {
-    const identity = wechatIdentity(message);
-    const thread = message.channel ?? message.senderId;
-    const sourceKey = conversationKey(chat, thread, identity);
+    const { sourceKey, memoryKey } = conversationKeys(chat, message);
     const key = task?.key ?? sourceKey;
     const existing = this.conversations.get(key);
     if (existing) {
       return { key, sourceKey, conversation: existing };
     }
-    const memoryKey = JSON.stringify(identity === undefined
-      ? [chat.messager.name, chat.name, thread]
-      : [chat.messager.name, identity.account, identity.username, thread]);
     const conversation: ConversationState = {
       task: task && { spec: task.spec, sourceKey },
       chat, memoryKey, latest: message, messages: [], revision: 0, ignoredThrough: 0,
@@ -536,23 +655,10 @@ export class ChatServer {
     if (this.closed) {
       return;
     }
-    const sources = message.messages?.length ? message.messages : [message];
-    const statusRequest = sources.find((source) => !source.isSelf && source.text.trim() === '/status' &&
-      chat.mainAccount !== undefined && source.senderId === chat.mainAccount);
-    // Reserved commands cannot be interpreted by the LLM or disclose status in groups.
-    const regularMessages = sources.filter((source) => source.text.trim() !== '/status');
-    if (statusRequest === undefined && regularMessages.length === 0) {
-      chat.trace?.('ignored reserved command');
-      return;
-    }
+    const regularMessages = message.messages ?? [message];
     const thread = message.channel ?? message.senderId;
     const { key, conversation } = this.getConversation(chat, message);
     conversation.latest = message;
-    if (statusRequest !== undefined) {
-      conversation.statusRequest = {
-        ...message, ...statusRequest, text: '/status', messages: undefined
-      };
-    }
     if (regularMessages.some((source) => !source.isSelf)) {
       conversation.hasPendingMessages = true;
       conversation.retryAttempts = 0;
@@ -588,8 +694,8 @@ export class ChatServer {
     }
     conversation.messages = conversation.messages.slice(-MAX_MESSAGES_PER_SNAPSHOT);
     chat.trace?.(`buffered thread=${traceId(thread)} count=${conversation.messages.length} revision=${conversation.revision} ` +
-      `pending=${conversation.hasPendingMessages} processing=${conversation.processing} status=${conversation.statusRequest !== undefined}`);
-    if (!conversation.processing && (conversation.hasPendingMessages || conversation.statusRequest !== undefined)) {
+      `pending=${conversation.hasPendingMessages} processing=${conversation.processing}`);
+    if (!conversation.processing && conversation.hasPendingMessages) {
       // Updating an existing Map entry preserves its FIFO position.
       this.pending.set(key, conversation);
     }
@@ -638,76 +744,69 @@ export class ChatServer {
       const { trace } = conversation.chat;
       trace?.(`turn started thread=${traceId(conversation.latest.channel ?? conversation.latest.senderId)} revision=${revision} queuedBehind=${this.pending.size}`);
       try {
-        if (conversation.statusRequest !== undefined) {
-          const request = conversation.statusRequest;
-          conversation.statusRequest = undefined;
-          trace?.('handling status request');
-          await this.handleStatus(conversation.chat, request);
-        } else {
-          conversation.hasPendingMessages = false;
-          const selfRevision = conversation.selfRevision;
-          const { task, chat } = conversation;
-          if (task) {
-            try {
-              await chat.messager.verifyTaskIdentity?.(conversation.latest, this.shutdown.signal);
-            } catch (error) {
-              logTask(chat, task.spec, 'skipped', 'unable to verify login');
-              throw error;
-            }
-            if (conversation.retryAttempts === 0) {
-              logTask(chat, task.spec, 'run');
-            }
-          }
-          const context = task ? this.conversations.get(task.sourceKey) : conversation;
-          const buffer = context?.messages ?? [];
-          const ignored = new Set(buffer.filter(entry => entry.revision <= (context?.ignoredThrough ?? 0))
-            .map(entry => entry.message));
-          let selected = buffer.map(entry => entry.message);
-          const ignoredSenderIds = new Set<string>();
-          // Exclusions apply before all decision filters, regardless of their order.
+        conversation.hasPendingMessages = false;
+        const selfRevision = conversation.selfRevision;
+        const { task, chat } = conversation;
+        if (task) {
           try {
-            selected = await this.selectMessages(conversation.chat, selected,
-              conversation.latest.channel ?? conversation.latest.senderId, ignoredSenderIds);
+            await chat.messager.verifyTaskIdentity?.(conversation.latest, this.shutdown.signal);
           } catch (error) {
-            this.filterFailures += 1;
+            logTask(chat, task.spec, 'skipped', 'unable to verify login');
             throw error;
           }
-          const retained = new Set(selected);
-          conversation.messages = conversation.messages.filter((entry) => entry.revision > revision || retained.has(entry.message));
-          // Split before redaction or transcription can replace or drop a source.
-          const prepare = async (sources: ConversationMessage[]) => {
-            if (ignoredSenderIds.size) {
-              sources = sources.map(message => redactIgnoredQuote(message, ignoredSenderIds));
-            }
-            if (conversation.chat.stt !== undefined) {
-              trace?.('checking voice input');
-              return conversation.chat.stt.transcribe(sources, this.shutdown.signal);
-            }
-            return sources.filter(source => source.audio === undefined);
-          };
-          const messages = await prepare(selected.filter(source => !ignored.has(source)));
-          const latestIncoming = task ? conversation.latest : [...messages].reverse().find((source) => !source.isSelf);
-          if (latestIncoming === undefined) {
-            trace?.('no incoming messages after selection');
-            continue;
+          if (conversation.retryAttempts === 0) {
+            logTask(chat, task.spec, 'run');
           }
-          const taskPrompt = task?.spec.prompt;
-          const snapshot: IncomingMessage = {
-            ...conversation.latest,
-            ...latestIncoming,
-            taskPrompt,
-            metadata: redactIgnoredMetadata(conversation.latest.metadata, ignoredSenderIds, conversation.latest.senderId),
-            text: taskPrompt ?? messages.map((message) =>
-              `${message.timestamp ?? ''} ${message.senderId}: ${message.text}`.trim()).join('\n'),
-            messages,
-            ignoredMessages: ignored.size ? await prepare(selected.filter(source => ignored.has(source))) : undefined
-          };
-          if (await this.handleMessage(conversation, snapshot, selfRevision, ignoredSenderIds, revision)) {
-            // Preserve arrivals during generation/delivery for the next turn.
-            conversation.messages = conversation.messages.filter((entry) => entry.revision > revision);
-          }
-          conversation.retryAttempts = 0;
         }
+        const context = task ? this.conversations.get(task.sourceKey) : conversation;
+        const buffer = context?.messages ?? [];
+        const ignored = new Set(buffer.filter(entry => entry.revision <= (context?.ignoredThrough ?? 0))
+          .map(entry => entry.message));
+        let selected = buffer.map(entry => entry.message);
+        const ignoredSenderIds = new Set<string>();
+        // Exclusions apply before all decision filters, regardless of their order.
+        try {
+          selected = await this.selectMessages(conversation.chat, selected,
+            conversation.latest.channel ?? conversation.latest.senderId, ignoredSenderIds);
+        } catch (error) {
+          this.filterFailures += 1;
+          throw error;
+        }
+        const retained = new Set(selected);
+        conversation.messages = conversation.messages.filter((entry) => entry.revision > revision || retained.has(entry.message));
+        // Split before redaction or transcription can replace or drop a source.
+        const prepare = async (sources: ConversationMessage[]) => {
+          if (ignoredSenderIds.size) {
+            sources = sources.map(message => redactIgnoredQuote(message, ignoredSenderIds));
+          }
+          if (conversation.chat.stt !== undefined) {
+            trace?.('checking voice input');
+            return conversation.chat.stt.transcribe(sources, this.shutdown.signal);
+          }
+          return sources.filter(source => source.audio === undefined);
+        };
+        const messages = await prepare(selected.filter(source => !ignored.has(source)));
+        const latestIncoming = task ? conversation.latest : [...messages].reverse().find((source) => !source.isSelf);
+        if (latestIncoming === undefined) {
+          trace?.('no incoming messages after selection');
+          continue;
+        }
+        const taskPrompt = task?.spec.prompt;
+        const snapshot: IncomingMessage = {
+          ...conversation.latest,
+          ...latestIncoming,
+          taskPrompt,
+          metadata: redactIgnoredMetadata(conversation.latest.metadata, ignoredSenderIds, conversation.latest.senderId),
+          text: taskPrompt ?? messages.map((message) =>
+            `${message.timestamp ?? ''} ${message.senderId}: ${message.text}`.trim()).join('\n'),
+          messages,
+          ignoredMessages: ignored.size ? await prepare(selected.filter(source => ignored.has(source))) : undefined
+        };
+        if (await this.handleMessage(conversation, snapshot, selfRevision, ignoredSenderIds, revision)) {
+          // Preserve arrivals during generation/delivery for the next turn.
+          conversation.messages = conversation.messages.filter((entry) => entry.revision > revision);
+        }
+        conversation.retryAttempts = 0;
       } catch (error) {
         if (error instanceof SupersededTurnError) {
           trace?.('turn superseded by self message');
@@ -733,9 +832,9 @@ export class ChatServer {
           clearTimeout(conversation.retryTimer);
           conversation.retryTimer = undefined;
         }
-        if (conversation.messages.length === 0 && conversation.statusRequest === undefined && conversation.retryTimer === undefined) {
+        if (conversation.messages.length === 0 && conversation.retryTimer === undefined) {
           this.conversations.delete(key);
-        } else if (!this.closed && (conversation.hasPendingMessages || conversation.statusRequest !== undefined)) {
+        } else if (!this.closed && conversation.hasPendingMessages) {
           // New arrivals and bounded pre-delivery retries return at the FIFO tail.
           this.pending.set(key, conversation);
         }
@@ -918,7 +1017,12 @@ export class ChatServer {
         return false;
       }
     }
-    const delivered = await this.deliverReply(chat, message, reply);
+    const delivered = await this.deliverReply(chat, message, reply, () => {
+      // A command can hold the adapter's delivery queue after generation finishes.
+      if (conversation.selfRevision !== selfRevision) {
+        throw new SupersededTurnError();
+      }
+    });
     if (generatedImageIds.length > 0) {
       try {
         await this.images.recordGeneratedDelivery(memoryKey, generatedImageIds, delivered);
@@ -938,6 +1042,64 @@ export class ChatServer {
     return false;
   }
 
+  /** Schedule commands independently of the conversation worker and its random delay. */
+  private scheduleCommand(chat: ResolvedChat, request: CommandRequest, memoryKey: string): string {
+    const key = request.command + memoryKey;
+    const previous = this.commands.get(key);
+    const now = Date.now();
+    if (previous && request.command === '/status') {
+      return 'skipped: already queued or running';
+    }
+    if (previous && (previous.running || previous.expiresAt > now)) {
+      return 'skipped: cooldown';
+    }
+    clearTimeout(previous?.timer);
+    const state: CommandState = {
+      expiresAt: now + (request.command === '/sum' ? SUMMARY_COOLDOWN_MS : 0),
+      timer: setTimeout(() => {
+        if (this.closed) {
+          return;
+        }
+        const run = request.command === '/status'
+          ? this.handleStatus(chat, request)
+          : this.handleSummary(chat, request, memoryKey);
+        state.running = run.catch((error: unknown) => {
+          if (!this.closed) {
+            this.processingFailures += 1;
+            this.lastProcessingError = `${request.command} failed (see server log)`;
+            this.lastProcessingErrorAt = new Date().toISOString();
+            console.error(`[chat:${chat.name}] command ${request.command} failed in ${request.channel}:`, error);
+          }
+        }).finally(() => {
+          state.running = undefined;
+          const remaining = state.expiresAt - Date.now();
+          if (this.closed || remaining <= 0) {
+            this.commands.delete(key);
+          } else {
+            state.timer = setTimeout(() => this.commands.delete(key), remaining);
+            state.timer.unref();
+          }
+        });
+      }, COMMAND_DELAY_MS)
+    };
+    this.commands.set(key, state);
+    return 'queued';
+  }
+
+  /** Read saved context only. Pending messages belong exclusively to the ordinary turn. */
+  private async handleSummary(chat: ResolvedChat, request: CommandRequest, memoryKey: string): Promise<void> {
+    const { signal } = this.shutdown;
+    await chat.messager.verifyTaskIdentity?.(request, signal);
+    signal.throwIfAborted();
+    const [memory, context] = await Promise.all([
+      this.memory.snapshot(memoryKey, chat.memoryTokenLimit), chat.contextFile?.load()
+    ]);
+    signal.throwIfAborted();
+    const text = await chat.replier.summarize(request.channel, memory, context, signal);
+    signal.throwIfAborted();
+    await this.deliverReply(chat, request, { text, channel: request.channel });
+  }
+
   /** Uses only local observations and always replies directly to the controller. */
   private async handleStatus(chat: ResolvedChat, message: IncomingMessage): Promise<void> {
     if (chat.mainAccount === undefined || message.senderId !== chat.mainAccount ||
@@ -952,7 +1114,7 @@ export class ChatServer {
       `${Math.max(0, Math.floor((Date.now() - Date.parse(value)) / 60_000))}m ago`;
     const text = [
       `ChatServer running; uptime ${Math.floor(minutes / 60)}h ${minutes % 60}m; pipelines ${this.started.length}/${this.options.chats.length}`,
-      `Queue: ${queued.length} conversations, ${buffered} messages; status ${[...this.conversations.values()].filter((item) => item.statusRequest !== undefined).length}; retries ${[...this.conversations.values()].filter((item) => item.retryTimer !== undefined).length}`,
+      `Queue: ${queued.length} conversations, ${buffered} messages; retries ${[...this.conversations.values()].filter((item) => item.retryTimer !== undefined).length}`,
       `Processing errors: ${this.processingFailures} (filters ${this.filterFailures})`,
       `Last processing error: ${this.lastProcessingError ?? 'none'} (${age(this.lastProcessingErrorAt)})`,
       `Deliveries: ${this.deliveries}; failures ${this.deliveryFailures}; last ${age(this.lastDeliveryAt)}`,
@@ -963,16 +1125,121 @@ export class ChatServer {
     await this.deliverReply(chat, message, { text: limitReplyText(text), direct: true });
   }
 
-  /** Normal replies and status reports share one paced delivery path. */
-  private async deliverReply(chat: ResolvedChat, message: IncomingMessage, reply: OutgoingMessage): Promise<boolean> {
+  /** Match the original message time, since stream replay can arrive long after the send. */
+  private consumeCommandEcho(memoryKey: string, source: ConversationMessage, timestamp?: string): boolean {
+    // Multiple pipelines can receive the same native message. Never spend a
+    // second send's fingerprint on another copy of an already matched echo.
+    const id = source.id && scopedDigest(memoryKey, source.id);
+    if (id && this.matchedCommandIds.has(id)) {
+      return true;
+    }
+    if (!this.commandEchoes.size) {
+      return false;
+    }
+    const fingerprint = commandFingerprint(memoryKey, source.text);
+    const now = Date.now();
+    const parsed = Date.parse(source.timestamp ?? timestamp ?? '');
+    if (!this.matchEchoTime(fingerprint, { createdAt: Number.isFinite(parsed) ? parsed : now, receivedAt: now })) {
+      return false;
+    }
+    if (id) {
+      this.matchedCommandIds.add(id);
+      if (this.matchedCommandIds.size > MAX_COMMAND_ECHOES) {
+        const oldest = this.matchedCommandIds.values().next();
+        if (!oldest.done) {
+          this.matchedCommandIds.delete(oldest.value);
+        }
+      }
+    }
+    return true;
+  }
+
+  private matchEchoTime(fingerprint: string, incoming: EchoTime): boolean {
+    const sends = [...this.commandEchoes].filter(echo => echo.fingerprint === fingerprint);
+    const candidates = sends.filter(send => fitsCommandSend(send, incoming));
+    if (!candidates.length || !matchCommandEcho(sends, incoming)) {
+      return false;
+    }
+    // A unique match is final. Keep ambiguous matches only while another
+    // identical reply is outstanding.
+    if (sends.every(send => send.match)) {
+      for (const send of sends) {
+        this.forgetCommandEcho(send);
+      }
+    } else if (candidates.length === 1) {
+      this.forgetCommandEcho(candidates[0]);
+    }
+    return true;
+  }
+
+  private forgetCommandEcho(echo: CommandEcho): void {
+    this.commandEchoes.delete(echo);
+    echo.stopWatching?.();
+  }
+
+  private rejectCommandEcho(echo: CommandEcho): void {
+    if (!this.commandEchoes.has(echo)) {
+      return;
+    }
+    this.forgetCommandEcho(echo);
+    // A provisional match must now belong to another identical send, if one fits.
+    if (echo.match) {
+      this.matchEchoTime(echo.fingerprint, echo.match);
+    }
+  }
+
+  private watchCommandFailure(echo: CommandEcho, watch: NonNullable<UnconfirmedDeliveryError['lateFailure']>): void {
+    // An early echo or cache eviction may already have released this send.
+    if (!this.commandEchoes.has(echo)) {
+      watch.dispose();
+      return;
+    }
+    const reject = () => this.rejectCommandEcho(echo);
+    echo.stopWatching = () => {
+      watch.signal.removeEventListener('abort', reject);
+      watch.dispose();
+    };
+    if (watch.signal.aborted) {
+      reject();
+    } else {
+      watch.signal.addEventListener('abort', reject, { once: true });
+    }
+  }
+
+  /** Start matching just before submission, since an echo can precede confirmation. */
+  private trackCommandEcho(chat: ResolvedChat, message: IncomingMessage, text: string): CommandEcho {
+    const fingerprint = commandFingerprint(conversationKeys(chat, message).memoryKey, text);
+    const echo = { fingerprint, startedAt: Date.now() };
+    this.commandEchoes.add(echo);
+    if (this.commandEchoes.size > MAX_COMMAND_ECHOES) {
+      const oldest = this.commandEchoes.values().next();
+      if (!oldest.done) {
+        this.forgetCommandEcho(oldest.value);
+      }
+    }
+    return echo;
+  }
+
+  /** Commands have already waited their own fixed delay. */
+  private async deliverReply(chat: ResolvedChat, message: IncomingMessage, reply: OutgoingMessage,
+    beforeSend?: () => void): Promise<boolean> {
     if (this.closed) {
       return false;
     }
-    // Only delivery attempts consume the slot; declined snapshots share it.
-    this.replySlotReady = false;
+    let echo: CommandEcho | undefined;
+    if (message.command === undefined) {
+      this.replySlotReady = false;
+    } else if (chat.messager.signalsCommandSubmission) {
+      beforeSend = () => {
+        echo ??= this.trackCommandEcho(chat, message, reply.text);
+      };
+    } else {
+      // Legacy adapters can echo synchronously from reply() without a callback.
+      echo = this.trackCommandEcho(chat, message, reply.text);
+    }
     try {
       chat.trace?.('delivery started');
-      await chat.messager.reply(message, reply, this.shutdown.signal);
+      await chat.messager.reply(message, reply, this.shutdown.signal, beforeSend);
       const destination = reply.direct ? message.senderId : reply.channel ?? message.channel ?? message.senderId;
       this.recordActivity(chat, message, destination, Date.now());
       chat.trace?.('delivery confirmed');
@@ -980,6 +1247,19 @@ export class ChatServer {
       this.lastDeliveryAt = new Date().toISOString();
       return true;
     } catch (error) {
+      if (error instanceof SupersededTurnError) {
+        this.replySlotReady = true;
+        throw error;
+      }
+      if (error instanceof UnconfirmedDeliveryError) {
+        if (echo && error.lateFailure) {
+          this.watchCommandFailure(echo, error.lateFailure);
+        } else {
+          error.lateFailure?.dispose();
+        }
+      } else if (echo) {
+        this.rejectCommandEcho(echo);
+      }
       this.deliveryFailures += 1;
       chat.trace?.('delivery failed, see console');
       console.error(
@@ -987,6 +1267,10 @@ export class ChatServer {
           `${(error as Error).message}`
       );
       return false;
+    } finally {
+      if (echo) {
+        echo.finishedAt = Date.now();
+      }
     }
   }
 }

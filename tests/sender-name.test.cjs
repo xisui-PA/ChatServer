@@ -249,15 +249,17 @@ test('display names cannot bypass sender exclusions or controller authorization 
   const server = new ChatServer({ chats: [] }, '/unused-sender-name-fixture');
   server.startProcessing = () => {};
   const chat = { name: 'fixture', mainAccount: owner, messager: { name: 'wechat' }, filters: [] };
-  await server.receiveMessage(chat, outsider);
-  assert.equal(server.pending.size, 0);
-  await server.receiveMessage(chat, controller);
-  assert.equal(server.pending.size, 1);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const sent = [];
   server.deliverReply = async (_chat, message) => { sent.push(message); return true; };
-  await server.handleStatus(chat, outsider);
+  await server.receiveMessage(chat, outsider);
+  assert.equal(server.commands.size, 0);
+  await server.receiveMessage(chat, controller);
+  assert.equal(server.pending.size, 0);
   assert.equal(sent.length, 0);
-  await server.handleStatus(chat, controller);
+  t.mock.timers.tick(5000);
+  await server.close();
+  t.mock.timers.reset();
   assert.equal(sent.length, 1);
   assert.equal(sent[0].senderId, owner);
 

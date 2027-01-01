@@ -151,10 +151,44 @@ sending. If the login has changed or cannot be verified, the run stops.
 
 Tokens are read at startup and need the `read`, `send`, and `media` scopes for the
 selected account. Group IDs typically end in `@chatroom`.
-`mainAccount`, when set, is monitored even if omitted from `chatIds`. Its exact
-`/status` command returns local queue, delivery, event-stream, and error information
-without calling a model; it uses the normal reply delay. Other senders and group
-status requests are ignored.
+`mainAccount`, when set, is monitored even if omitted from `chatIds`.
+
+### Chat commands
+
+Send a command as a message on its own. Both commands wait five seconds before
+processing, independently of the normal reply queue. Generation and delivery
+take additional time. The console logs the command, sender, chat and whether
+the request was queued, ignored or skipped.
+
+- `/sum` asks the reply model to summarize the two most recent topics in the
+  same chat. Requests from ignored senders and the signed-in account receive
+  no reply and leave the cooldown unchanged. The first accepted request starts
+  a ten-minute cooldown shared by everyone in that chat. Further requests
+  during that time receive no reply. Restarting the server resets the cooldown.
+- `/status` returns local queue, delivery, event-stream and error information
+  only to `mainAccount` in a direct chat. It makes no model call and has no
+  ten-minute cooldown. Other senders and group status requests are ignored.
+
+Summaries use saved notes and confirmed replies from the chat, with the
+configured background context for interpretation. Pending messages are
+excluded, so very recent topics may be missing. Commands and their replies
+stay out of the conversation buffer, notes and reply history. If someone
+sends `/sum` between two pending messages, the next ordinary turn still
+receives those two messages together.
+
+ChatServer starts matching WeChat command replies when it submits the send
+request, after waiting for earlier deliveries and verifying the login.
+It keeps up to 2,000 reply fingerprints and 2,000 matched message ID hashes
+in memory. If several pipelines receive the same message in the same chat
+and login, each skips it. For a new message ID, ChatServer compares the
+chat, login, text and original message time, allowing ten minutes of clock skew.
+If identical replies fit multiple sends, the server can revise earlier
+matches as more replies arrive. Each send can suppress only one reply.
+If the original message time is missing or invalid, it uses the time of receipt.
+An uncertain send keeps its fingerprint because the reply may still arrive.
+If WeChat supplied a send ID, a matching cancellation or failure event
+removes the fingerprint even after a timeout. A manual message with
+identical text in that time window can be mistaken for an outstanding reply.
 
 ### Filters
 
@@ -1077,8 +1111,9 @@ context even though every event was delivered individually. The cutoff is the
 message's saved `createdAt`: a message whose source time precedes startup, or that
 the daemon reports without a time, is skipped and remembered so a replay never
 delivers it. Equal source times are never merged or dropped. Self messages provide
-context without triggering replies; manual replies arriving during generation
-invalidate the pending answer. A replayed cursor at or below the checkpoint is
+context without triggering replies. A manual reply during generation, while
+waiting for another delivery or during the first media upload invalidates
+the pending answer. A replayed cursor at or below the checkpoint is
 compared as an integer string (never as a float) and skipped, so the checkpoint never
 regresses. Recently handled message IDs are kept in a bounded in-memory cache — the
 cursor checkpoint is the primary de-duplication — and the cache is cleared on stop,

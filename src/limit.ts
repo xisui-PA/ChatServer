@@ -176,6 +176,13 @@ export const MAX_SETUP_CHOICES = 30;
 export const MIN_REPLY_DELAY_MS = 30_000;
 /** Inclusive maximum random delay before a reply slot becomes available. */
 export const MAX_REPLY_DELAY_MS = 120_000;
+/** Commands run independently of normal reply pacing. Only summaries have a cooldown. */
+export const COMMAND_DELAY_MS = 5_000;
+export const SUMMARY_COOLDOWN_MS = 10 * 60_000;
+/** Per-cache bound for command sends, matched native message IDs and late failure watches. */
+export const MAX_COMMAND_ECHOES = 2_000;
+/** Tolerance between daemon message creation time and the local delivery interval. */
+export const COMMAND_ECHO_CLOCK_SKEW_MS = 10 * 60_000;
 /** Maximum deferred conversation retries for pending media. */
 export const MAX_PENDING_MEDIA_RETRIES = 2;
 /** Initial delay for pending-media retries; doubles on each retry. */
