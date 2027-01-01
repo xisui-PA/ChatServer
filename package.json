@@ -67,6 +67,7 @@
     "webpack-cli": "^7.2.3"
   },
   "dependencies": {
+    "croner": "^11.2.2",
     "htmlparser2": "^12.0.0",
     "js-tiktoken": "^1.0.21",
     "undici": "^8.14.1"

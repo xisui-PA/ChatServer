@@ -4,7 +4,7 @@
 
 | Topic | Jump to |
 | --- | --- |
-| [Configuration](#configuration) | [Chat settings](#chat-settings) · [WeChat options](#wechat-options) · [Filters](#filters) · [Quotes](#wechat-quoted-replies) |
+| [Configuration](#configuration) | [Chat settings](#chat-settings) · [Scheduled tasks](#scheduled-tasks) · [WeChat options](#wechat-options) · [Filters](#filters) · [Quotes](#wechat-quoted-replies) |
 | [Conversation](#persona) | [Background context](#background-context) · [Memory](#token-usage-and-conversation-memory) · [Tools](#tools) |
 | [Models](#models) | [Commands](#model-commands) · [Speech tests](#test-speech-models) · [Image tests](#test-image-models) |
 | [Media](#media) | [Images](#image-generation-and-editing) · [Voice input](#incoming-voice) · [Voice replies](#voice-replies-tts) · [Video](#incoming-videos) · [Transcription](#video-transcription) |
@@ -51,6 +51,7 @@ Each entry in `chats` requires `messager`. The other fields are optional.
 | `messager.memoryTokenLimit` | Exact per-conversation budget for notes and confirmed replies, overriding the startup preset |
 | `messager.persona` | Optional replier identity, tone, and conversational style |
 | `messager.mainAccount` | Optional exact sender ID allowed to query `/status` in a direct chat |
+| `messager.tasks` | Optional [scheduled prompts](#scheduled-tasks) for individual chats. Omit or use `[]` to disable. |
 | `messager.localTools` | Local tool names or `{ "type": "name" }` objects. Omit for the default tools, including `image_generation` when an image model is configured. Use `[]` to disable local tools. |
 | `messager.apiTools` | Hosted tool type strings or definition objects; omitted or `[]` enables none |
 | `messager.imageWidthLimit` | Maximum generated image width in pixels, defaulting to 1920 / 2560 / 3840 for low / high / xhigh |
@@ -67,6 +68,75 @@ Each entry in `chats` requires `messager`. The other fields are optional.
 | `imageGen.randomSeed` | Set to `true` to send an independent random seed for each generation and edit. Defaults to `false`, which omits `seed`. |
 | `imageGen.imageConversionCmd` | Optional local command that converts every result from the dedicated model before caching or delivery. Requires `{input}` and `{output}`. |
 
+### Scheduled tasks
+
+Add `tasks` inside `messager` and restart ChatServer. This example checks the
+chat daily at 21:00 server time and queues a summary if the chat has been
+quiet for more than three hours.
+
+```json
+{
+  "name": "wechat",
+  "replier": "provider/model-id",
+  "options": { "chatIds": ["12345@chatroom"] },
+  "tasks": [
+    {
+      "name": "Daily summary",
+      "chatId": "12345@chatroom",
+      "prompt": "Summarize today's decisions and open questions. Stay silent if there is nothing to report.",
+      "cron": "0 21 * * *",
+      "silentChatOnly": 3
+    }
+  ]
+}
+```
+
+Each task requires `name`, `chatId`, `prompt` and `cron`. `name` identifies
+the task in logs. `chatId` is the exact destination thread ID. If you
+restrict incoming messages with
+`options.chatIds`, include that ID to collect context. A task can still send to
+its configured destination even when the thread is not monitored.
+
+`silentChatOnly` is optional. Omit it or set it to `0` to run regardless of
+activity. A positive number sets the required hours of silence, so `0.5` means
+30 minutes. In the example, a message at 18:00 or later skips that evening's
+run. ChatServer measures silence from the scheduled time even if the cron
+callback runs late. It checks before queuing the task for delivery. A skipped
+task waits until its next scheduled time.
+
+Incoming and outgoing messages count, including ignored senders, manual
+messages and confirmed bot replies. For a positive threshold, if recent
+activity is not already known, ChatServer checks the
+[WeChat thread preview](https://thisnick.github.io/agent-wechat/reference/http/threads/)
+for activity before startup or outside the monitored chats. An empty chat
+qualifies. If the adapter lacks `getLastMessageTime` or cannot verify silence,
+ChatServer skips the task. The console logs each run or skip with its task name, chat ID
+and the reason for any skip.
+
+The replier follows `prompt` using that chat's available memory and recent
+buffered messages. It cannot retrieve a full day's transcript. Sender
+exclusions still apply. Tasks skip inbound reply decisions and leave pending
+messages for normal processing.
+
+`cron` uses minute, hour, day of month, month and day of week, with optional
+seconds first. Schedules use the server's local timezone. The model receives
+the original local run time and timezone so that “today” still means the
+scheduled day if processing crosses midnight. The `current_time` tool also
+defaults to server-local time. It accepts an explicit timezone such as `UTC`.
+
+ChatServer uses the timezone of the operating system or container where it
+runs. This can differ from the timezone on your WeChat device. For example,
+on a server set to UTC, `0 21 * * *` runs at 21:00 UTC. To keep the same local
+schedule across deployments, set the `TZ` environment variable before starting
+ChatServer, for example `TZ=America/Los_Angeles`. The same timezone applies to
+chat and memory timestamps shown to the model.
+
+Tasks use the normal delivery queue and 30–120 second pacing. Pending media
+can defer a task for up to two retries, queued after 30 and 60 seconds.
+Overlapping triggers and runs missed while offline are skipped. WeChat checks
+the queued login against the daemon before reading chat context and before
+sending. If the login has changed or cannot be verified, the run stops.
+
 ### WeChat options
 
 | Option | Default | Meaning |
@@ -81,10 +151,44 @@ Each entry in `chats` requires `messager`. The other fields are optional.
 
 Tokens are read at startup and need the `read`, `send`, and `media` scopes for the
 selected account. Group IDs typically end in `@chatroom`.
-`mainAccount`, when set, is monitored even if omitted from `chatIds`. Its exact
-`/status` command returns local queue, delivery, event-stream, and error information
-without calling a model; it uses the normal reply delay. Other senders and group
-status requests are ignored.
+`mainAccount`, when set, is monitored even if omitted from `chatIds`.
+
+### Chat commands
+
+Send a command as a message on its own. Both commands wait five seconds before
+processing, independently of the normal reply queue. Generation and delivery
+take additional time. The console logs the command, sender, chat and whether
+the request was queued, ignored or skipped.
+
+- `/sum` asks the reply model to summarize the two most recent topics in the
+  same chat. Requests from ignored senders and the signed-in account receive
+  no reply and leave the cooldown unchanged. The first accepted request starts
+  a ten-minute cooldown shared by everyone in that chat. Further requests
+  during that time receive no reply. Restarting the server resets the cooldown.
+- `/status` returns local queue, delivery, event-stream and error information
+  only to `mainAccount` in a direct chat. It makes no model call and has no
+  ten-minute cooldown. Other senders and group status requests are ignored.
+
+Summaries use saved notes and confirmed replies from the chat, with the
+configured background context for interpretation. Pending messages are
+excluded, so very recent topics may be missing. Commands and their replies
+stay out of the conversation buffer, notes and reply history. If someone
+sends `/sum` between two pending messages, the next ordinary turn still
+receives those two messages together.
+
+ChatServer starts matching WeChat command replies when it submits the send
+request, after waiting for earlier deliveries and verifying the login.
+It keeps up to 2,000 reply fingerprints and 2,000 matched message ID hashes
+in memory. If several pipelines receive the same message in the same chat
+and login, each skips it. For a new message ID, ChatServer compares the
+chat, login, text and original message time, allowing ten minutes of clock skew.
+If identical replies fit multiple sends, the server can revise earlier
+matches as more replies arrive. Each send can suppress only one reply.
+If the original message time is missing or invalid, it uses the time of receipt.
+An uncertain send keeps its fingerprint because the reply may still arrive.
+If WeChat supplied a send ID, a matching cancellation or failure event
+removes the fingerprint even after a timeout. A manual message with
+identical text in that time window can be mistaken for an outstanding reply.
 
 ### Filters
 
@@ -258,7 +362,9 @@ compact rows with millisecond timestamps and records the expiry policy and any
 common reply channel once per file. Media caches are separate.
 
 The memory budget counts the compact JSON supplied to the model, including
-metadata. The model sees UTC times to the second and short note and reply IDs
+metadata. The model sees server-local times to the second with the UTC offset
+at each event. This distinguishes repeated times when daylight saving ends,
+such as `01:30:00-07:00` and `01:30:00-08:00`. Notes and replies use short IDs
 for the current request. ChatServer maps those IDs back to the stored entries
 when applying updates. Only visible note IDs can be forgotten. A note can cite
 visible memory entries, messages in the fitted snapshot, and source messages
@@ -961,7 +1067,7 @@ bans.
 
 ### Queue
 
-One FIFO entry per conversation. Each turn uses messages since the last
+Inbound traffic uses one FIFO entry per conversation. Each turn uses messages since the last
 successful reply or replier decision to stay silent, capped at the latest 30 source
 messages. After a filter denies a snapshot, later prompts show those messages
 separately in `ignoredMessages`. Filters and the replier can use them to understand
@@ -1005,8 +1111,9 @@ context even though every event was delivered individually. The cutoff is the
 message's saved `createdAt`: a message whose source time precedes startup, or that
 the daemon reports without a time, is skipped and remembered so a replay never
 delivers it. Equal source times are never merged or dropped. Self messages provide
-context without triggering replies; manual replies arriving during generation
-invalidate the pending answer. A replayed cursor at or below the checkpoint is
+context without triggering replies. A manual reply during generation, while
+waiting for another delivery or during the first media upload invalidates
+the pending answer. A replayed cursor at or below the checkpoint is
 compared as an integer string (never as a float) and skipped, so the checkpoint never
 regresses. Recently handled message IDs are kept in a bounded in-memory cache — the
 cursor checkpoint is the primary de-duplication — and the cache is cleared on stop,

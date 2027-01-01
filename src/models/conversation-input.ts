@@ -1,5 +1,6 @@
 import { MAX_IMAGES_PER_SNAPSHOT, MAX_MEDIA_ATTEMPTS, MAX_MESSAGES_PER_SNAPSHOT, VIDEO_TRANSCRIPT_TOKENS } from '../limit';
 import { ContextLimits, LOW_CONTEXT } from '../context-limits';
+import { localSourceTime, localTimestamp } from '../local-time';
 import { fittingMemory } from '../conversations/memory-budget';
 import { memoryTokens, modelMemory } from '../conversations/memory-format';
 import type { ConversationMemory } from '../conversations/interface';
@@ -176,7 +177,7 @@ function boundedSnapshot(message: IncomingMessage, limits: ContextLimits): Snaps
   for (const source of sources.reverse()) {
     const item: SnapshotMessage = {
       id: source.id ?? '', ...boundedSender(source, limits),
-      timestamp: source.timestamp, isSelf: source.isSelf === true,
+      timestamp: localSourceTime(source.timestamp), isSelf: source.isSelf === true,
       text: boundedText(source.text, limits.messageTextTokens),
       quote: source.quote && boundedQuote(source.quote, limits),
       canQuote: source.id && source.quoteTarget && source.quoteTarget.threadId === message.channel &&
@@ -265,7 +266,7 @@ async function buildInput(message: IncomingMessage, attachImages: boolean, attac
   const envelope = {
     channel: boundedText(message.channel ?? message.senderId, limits.conversationIdTokens),
     ...(ignoredCount ? { ignoredMessages: messages.slice(0, ignoredCount) } : {}),
-    messages: messages.slice(ignoredCount), currentTimestamp: new Date().toISOString()
+    messages: messages.slice(ignoredCount), currentTimestamp: localTimestamp(new Date())
   };
   const tools = Array.isArray(options.tools) ? options.tools : [];
   const withTools = tools.length > 0;
@@ -293,7 +294,7 @@ async function buildInput(message: IncomingMessage, attachImages: boolean, attac
           continue;
         }
         const label = { type: 'input_text', text: JSON.stringify({
-          imageId: image.id, messageId: source.id, ...boundedSender(imageAuthor(source, image), limits), timestamp: source.timestamp
+          imageId: image.id, messageId: source.id, ...boundedSender(imageAuthor(source, image), limits), timestamp: localSourceTime(source.timestamp)
         }) };
         const cost = modelInputTokens([label, { type: 'input_image', image_url: '', detail: 'auto' }], '');
         if (cost <= available) {
@@ -387,7 +388,7 @@ async function buildInput(message: IncomingMessage, attachImages: boolean, attac
         sourceMessageIds.add(image.messageId);
       }
       cachedImages = images.filter((image) => !currentImageIds.has(image.id)).map((image) => ({
-        ...image, ...boundedSender(image, limits)
+        ...image, ...boundedSender(image, limits), timestamp: localSourceTime(image.timestamp), expiresAt: localSourceTime(image.expiresAt)
       }));
       while (cachedImages.length > 0 && countTokens(JSON.stringify(cachedImages)) > limits.cachedImageReferenceTokens) {
         cachedImages.shift();
@@ -405,7 +406,7 @@ async function buildInput(message: IncomingMessage, attachImages: boolean, attac
         sourceMessageIds.add(video.messageId);
       }
       cachedVideos = videos.filter((video) => !currentVideoIds.has(video.id)).map((video) => ({
-        ...video, ...boundedSender(video, limits)
+        ...video, ...boundedSender(video, limits), timestamp: localSourceTime(video.timestamp), expiresAt: localSourceTime(video.expiresAt)
       }));
       while (cachedVideos.length > 0 && countTokens(JSON.stringify(cachedVideos)) > limits.cachedVideoReferenceTokens) {
         cachedVideos.shift();
@@ -468,7 +469,7 @@ async function buildInput(message: IncomingMessage, attachImages: boolean, attac
         for (const frame of video?.frames ?? []) {
           remaining -= cost;
           parts.push({ type: 'input_text', text: JSON.stringify({
-            imageId: frame.id, messageId: source.id, ...sender, timestamp: source.timestamp,
+            imageId: frame.id, messageId: source.id, ...sender, timestamp: localSourceTime(source.timestamp),
             videoId: source.video.id, videoTimestampSeconds: frame.videoTimestampSeconds
           }) });
           parts.push({ type: 'input_image', image_url: frame.dataUrl, detail: 'auto' });

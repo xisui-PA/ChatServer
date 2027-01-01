@@ -1,4 +1,5 @@
 import { MAX_MEMORY_ID_CHARS, MAX_TOOL_OUTPUT_CHARS, MAX_VIDEO_FRAMES_PER_MINUTE } from '../limit';
+import { localSourceTime } from '../local-time';
 import { IncomingMessage } from '../messagers/interface';
 import { readConversationVideo } from '../models/video-input';
 import { validateVideoFrameRate, validateVideoTimestamp } from '../models/video-frames';
@@ -61,7 +62,7 @@ export class ReadVideoTool implements Tool {
     const transcript = content === 'frames' ? undefined :
       await readVideoTranscript(this.message, videoId, signal, timestampSeconds, cursor);
     const header = { videoId, messageId: source.source.id, ...boundedSender(source.source, this.message.contextLimits),
-      timestamp: source.source.timestamp, transcript };
+      timestamp: localSourceTime(source.source.timestamp), transcript };
     // Reserve the actual transcript/metadata; a frames-only result does not need the full text allowance.
     const textReserve = modelInputTokens(JSON.stringify({ ok: true, result: { ...header,
       durationSeconds: transcript?.durationSeconds ?? source.durationSeconds,

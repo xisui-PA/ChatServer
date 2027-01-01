@@ -109,6 +109,10 @@ export interface ConversationMessage {
 
 /** A message or conversation snapshot normalized for the processing pipeline. */
 export interface IncomingMessage extends ConversationMessage {
+  /** Reserved commands run outside the conversation queue. */
+  command?: '/sum' | '/status';
+  /** Operator instruction for a scheduled turn. Snapshot sources remain chat context only. */
+  taskPrompt?: string;
   /** Startup budgets used by filters, repliers, and their media tools. */
   contextLimits?: ContextLimits;
   /** Individual source messages in the current bundle or turn, in order. */
@@ -169,6 +173,18 @@ export interface OutgoingMessage {
  */
 export type MessageHandler = (message: IncomingMessage) => void;
 
+/** A submitted reply may still appear in the incoming stream despite a failed confirmation. */
+export class UnconfirmedDeliveryError extends Error {
+  public constructor(
+    message?: string,
+    options?: ErrorOptions,
+    /** Aborts on definitive rejection. Release the watch when the echo is no longer expected. */
+    public readonly lateFailure?: { signal: AbortSignal; dispose(): void }
+  ) {
+    super(message, options);
+  }
+}
+
 /** Locally observed adapter health; reading it must not make network requests. */
 export interface MessagerStatus {
   active: boolean;
@@ -192,6 +208,8 @@ export interface MessagerStatus {
 export interface MessagerAdapter {
   /** Human-readable adapter name, used in logs. */
   readonly name: string;
+  /** Calls beforeSend immediately before submitting command text, after all queue and login checks. */
+  readonly signalsCommandSubmission?: boolean;
   /**
    * Starts listening and invokes `handler` for every inbound message.
    * Called once by the server after construction.
@@ -200,16 +218,25 @@ export interface MessagerAdapter {
   /**
    * Delivers a reply that corresponds to an inbound message.
    * Implementations decide how to route it (e.g. broadcast or direct reply).
+   * After any queue wait, call beforeSend before starting delivery. It can throw to skip a stale reply.
+   * Throw UnconfirmedDeliveryError if the reply may have reached the chat.
    */
   reply(
     message: IncomingMessage,
     reply: OutgoingMessage,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    beforeSend?: () => void
   ): void | Promise<void>;
   /** Returns cached health information for authorized server status queries. */
   getStatus?(): MessagerStatus;
   /** Stable service and account identifiers, including accounts selected at startup. */
   getAccountScope?(): readonly [string, string | undefined];
+  /** Capture the active delivery identity when a scheduled task becomes due. */
+  getTaskMetadata?(): IncomingMessage['metadata'];
+  /** Confirm the captured login before reading a scheduled task's conversation. */
+  verifyTaskIdentity?(message: IncomingMessage, signal?: AbortSignal): Promise<void>;
+  /** Latest incoming or outgoing message time in milliseconds, or null for an empty chat. */
+  getLastMessageTime?(message: IncomingMessage, signal?: AbortSignal): Promise<number | null>;
   /** Restores a lazy video loader, fenced to its original signed-in identity. */
   restoreVideo?(source: VideoSource): IncomingVideo | undefined;
   /** Releases transport resources. Called when the server closes. */

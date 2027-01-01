@@ -1,4 +1,5 @@
 import { LOW_CONTEXT } from '../context-limits';
+import { localSourceTime } from '../local-time';
 import { MAX_MODEL_TOOL_CALLS } from '../limit';
 import { getModelApiKey } from './credentials';
 import { findProvider, loadModels } from './model-store';
@@ -305,7 +306,7 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, Image
         const content: Record<string, unknown>[] = [];
         for (const image of toolOutput.images) {
           content.push({ type: 'input_text', text: JSON.stringify({
-            imageId: image.id, messageId: image.messageId, ...boundedSender(image, this.limits), timestamp: image.timestamp,
+            imageId: image.id, messageId: image.messageId, ...boundedSender(image, this.limits), timestamp: localSourceTime(image.timestamp),
             origin: image.origin, deliveryStatus: image.deliveryStatus,
             videoId: image.videoId, videoTimestampSeconds: image.videoTimestampSeconds
           }) });

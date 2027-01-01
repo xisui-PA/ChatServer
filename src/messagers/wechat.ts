@@ -1,4 +1,5 @@
 import {
+  MAX_COMMAND_ECHOES,
   MAX_MEDIA_BYTES,
   MAX_IMAGE_BYTES,
   MAX_SSE_ERROR_BYTES,
@@ -17,7 +18,7 @@ import {
   WECHAT_SEND_CANCEL_TIMEOUT_MS,
   WECHAT_SEND_TIMEOUT_MS
 } from '../limit';
-import { AudioFile, AudioLoadResult, ImageLoadResult, IncomingMessage, IncomingVideo, MessageHandler, MessageQuote, MessagerAdapter, MessagerStatus, OutgoingMessage, VideoLoadResult, VideoSource } from './interface';
+import { AudioFile, AudioLoadResult, ImageLoadResult, IncomingMessage, IncomingVideo, MessageHandler, MessageQuote, MessagerAdapter, MessagerStatus, OutgoingMessage, UnconfirmedDeliveryError, VideoLoadResult, VideoSource } from './interface';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ImageUnavailableError, imageDataUrl } from './images';
@@ -74,8 +75,7 @@ interface PendingSend {
   account: string;
   username: string | undefined;
   threadId: string;
-  state: string;
-  detail?: string;
+  outcome?: SendOutcome;
   settled: boolean;
   read(signal: AbortSignal): Promise<{ id: string; state: string; detail?: string }>;
   resolve: (outcome: SendOutcome) => void;
@@ -132,7 +132,7 @@ interface SendHandle {
   state: string;
   detail?: string;
   read(signal: AbortSignal): Promise<{ id: string; state: string; detail?: string }>;
-  cancel(): Promise<void>;
+  cancel(): Promise<SendOutcome | void>;
 }
 
 /** Page shape shared by the daemon's list routes. */
@@ -559,6 +559,7 @@ class SseParser {
 /** Receives text and lazy media references from agent-wechat's event stream; never listens on a port. */
 export class WechatMessagerAdapter implements MessagerAdapter {
   public readonly name = 'wechat';
+  public readonly signalsCommandSubmission = true;
   private readonly baseUrl: string;
   private readonly reconnect: number;
   private readonly timeout: number;
@@ -568,6 +569,8 @@ export class WechatMessagerAdapter implements MessagerAdapter {
   private readonly seen = new Set<string>();
   /** Nonterminal outbound operations waiting for a matching event-stream update. */
   private readonly pending = new Map<string, PendingSend>();
+  /** Unconfirmed command sends retain only their origin, send ID and failure signal. */
+  private readonly unconfirmed = new Map<string, AbortController>();
   private readonly token: string;
   private account?: string;
   private selfUsername?: string;
@@ -640,6 +643,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     await Promise.allSettled([this.streaming, this.sending]);
     this.streaming = undefined;
     this.rejectPending('WeChat adapter stopped before delivery was confirmed.');
+    this.unconfirmed.clear();
     this.names.clear();
     this.seen.clear();
     this.after = undefined;
@@ -648,7 +652,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
   }
 
   /** Serializes deliveries; the server schedules the delay before building its snapshot. */
-  public reply(message: IncomingMessage, reply: OutgoingMessage, signal?: AbortSignal): Promise<void> {
+  public reply(message: IncomingMessage, reply: OutgoingMessage, signal?: AbortSignal, beforeSend?: () => void): Promise<void> {
     const send = this.sending.then(async () => {
       this.requireActiveAccount(message);
       signal?.throwIfAborted();
@@ -665,12 +669,17 @@ export class WechatMessagerAdapter implements MessagerAdapter {
         throw new Error('WeChat image replies cannot also contain voice audio.');
       }
       const voice = reply.voice ? this.validateVoice(reply.audio) : undefined;
+      if (images.length || voice !== undefined) {
+        beforeSend?.();
+      }
       if (images.length > 0) {
         // The v2 API has no combined image/text send; a caption is a separate text send.
-        for (const image of images) {
+        for (const [index, image] of images.entries()) {
           this.requireActiveAccount(message);
           signal?.throwIfAborted();
-          await this.sendMedia(message, account, accountPath, destination, 'image', image, signal);
+          // Once delivery starts, our own first image can echo before the rest of the reply.
+          await this.sendMedia(message, account, accountPath, destination, 'image', image, signal,
+            index === 0 ? beforeSend : undefined);
         }
         if (reply.text.trim()) {
           await this.sendText(message, account, accountPath, destination, reply.text, reply.quoteMessageId, signal);
@@ -678,10 +687,10 @@ export class WechatMessagerAdapter implements MessagerAdapter {
         return;
       }
       if (voice !== undefined) {
-        await this.sendMedia(message, account, accountPath, destination, 'voice', voice, signal);
+        await this.sendMedia(message, account, accountPath, destination, 'voice', voice, signal, beforeSend);
         return;
       }
-      await this.sendText(message, account, accountPath, destination, reply.text, reply.quoteMessageId, signal);
+      await this.sendText(message, account, accountPath, destination, reply.text, reply.quoteMessageId, signal, beforeSend);
     });
     // A failed attempt must not poison the queue or cause an automatic retry.
     this.sending = send.catch(() => {});
@@ -690,6 +699,40 @@ export class WechatMessagerAdapter implements MessagerAdapter {
 
   public getAccountScope(): readonly [string, string | undefined] {
     return [this.baseUrl, this.account ?? this.options.accountId?.trim()];
+  }
+
+  public getTaskMetadata(): IncomingMessage['metadata'] {
+    this.requireAccount(this.account, this.selfUsername);
+    return { wechatAccount: this.account, wechatUsername: this.selfUsername };
+  }
+
+  /** The event stream may be disconnected or behind a login change. Never retarget a queued task. */
+  public async verifyTaskIdentity(message: IncomingMessage, signal?: AbortSignal): Promise<void> {
+    this.requireActiveAccount(message);
+    const account = await this.readAccount(signal);
+    signal?.throwIfAborted();
+    this.requireActiveAccount(message);
+    this.requireAccount(account.id, account.ownUsername);
+  }
+
+  /** A thread preview covers activity before startup and outside the live stream's filters. */
+  public async getLastMessageTime(message: IncomingMessage, signal?: AbortSignal): Promise<number | null> {
+    await this.verifyTaskIdentity(message, signal);
+    const threadId = message.channel ?? message.senderId;
+    const thread = await this.request(`${this.accountPath}/threads/${encodeURIComponent(threadId)}`, undefined, signal);
+    this.requireActiveAccount(message);
+    if (!isRecord(thread) || thread.id !== threadId || thread.accountId !== this.accountId) {
+      throw new Error('Unexpected WeChat task thread identity.');
+    }
+    if (thread.lastMessage === null) {
+      return null;
+    }
+    const latest = thread.lastMessage;
+    const time = isRecord(latest) && isString(latest.createdAt) ? Date.parse(latest.createdAt) : NaN;
+    if (!Number.isFinite(time)) {
+      throw new Error('WeChat last message time is unavailable.');
+    }
+    return time;
   }
 
   public getStatus(): MessagerStatus {
@@ -785,12 +828,12 @@ export class WechatMessagerAdapter implements MessagerAdapter {
   }
 
   /** Reads the configured account or requires exactly one authenticated account. */
-  private async readAccount(): Promise<AccountSummary> {
+  private async readAccount(signal?: AbortSignal): Promise<AccountSummary> {
     const configured = this.options.accountId?.trim();
     if (configured !== undefined) {
       let entry: unknown;
       try {
-        entry = await this.request(`/v1/accounts/${encodeURIComponent(configured)}`);
+        entry = await this.request(`/v1/accounts/${encodeURIComponent(configured)}`, undefined, signal);
       } catch (error) {
         if (error instanceof WechatRequestError && error.status === 404) {
           throw new Error(`WeChat account "${configured}" is not visible to this token.`);
@@ -801,7 +844,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
       this.requireUsable(account, configured);
       return account;
     }
-    const body = await this.request('/v1/accounts');
+    const body = await this.request('/v1/accounts', undefined, signal);
     if (!isRecord(body) || !Array.isArray(body.items)) {
       throw new Error('Unexpected WeChat accounts response.');
     }
@@ -1090,17 +1133,45 @@ export class WechatMessagerAdapter implements MessagerAdapter {
    */
   private handleSendUpdated(data: Record<string, unknown>): void {
     const id = data.id;
-    if (!isString(id) || !id || data.kind !== undefined) {
+    if (!isString(id) || !id || data.kind !== undefined || !isString(data.state) || !SEND_STATES.has(data.state) ||
+      data.accountId !== this.account || !isString(data.destination)) {
       return;
     }
     const pending = this.pending.get(`send\u0000${id}`);
-    if (pending === undefined || pending.family !== 'send' ||
-      data.accountId !== pending.account || data.destination !== pending.threadId ||
-      this.account !== pending.account || this.selfUsername !== pending.username ||
-      !isString(data.state) || !SEND_STATES.has(data.state)) {
+    if (pending && pending.family === 'send' && data.accountId === pending.account &&
+      data.destination === pending.threadId && this.selfUsername === pending.username) {
+      this.applyOutcome(pending, data.state, isString(data.errorCode) ? data.errorCode : undefined);
       return;
     }
-    this.applyOutcome(pending, data.state, isString(data.errorCode) ? data.errorCode : undefined);
+    if (this.unconfirmed.size && (data.state === 'accepted' || data.state === 'cancelled' || data.state === 'failed')) {
+      const key = JSON.stringify([this.account, this.selfUsername, data.destination, id]);
+      const watch = this.unconfirmed.get(key);
+      this.unconfirmed.delete(key);
+      if (data.state !== 'accepted') {
+        watch?.abort();
+      }
+    }
+  }
+
+  /** Keep observing a known send after timeout without retaining its request or retrying it. */
+  private watchCommandFailure(message: IncomingMessage, threadId: string, id: string) {
+    const key = JSON.stringify([message.metadata?.wechatAccount, message.metadata?.wechatUsername, threadId, id]);
+    const watch = new AbortController();
+    this.unconfirmed.set(key, watch);
+    if (this.unconfirmed.size > MAX_COMMAND_ECHOES) {
+      const oldest = this.unconfirmed.keys().next();
+      if (!oldest.done) {
+        this.unconfirmed.delete(oldest.value);
+      }
+    }
+    return {
+      signal: watch.signal,
+      dispose: () => {
+        if (this.unconfirmed.get(key) === watch) {
+          this.unconfirmed.delete(key);
+        }
+      }
+    };
   }
 
   /** Confirms a media waiter from `job.updated`; other job kinds, threads, and IDs are ignored. */
@@ -1627,12 +1698,17 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     destination: string,
     kind: 'image' | 'voice',
     media: { data: Uint8Array; filename: string; mimeType: string },
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    beforeSend?: () => void
   ): Promise<void> {
     await this.runSend(message, `${kind} job`, 'job', destination, async (operationSignal) => {
       const sourceId = await this.upload(accountPath, media, operationSignal);
+      if (message.taskPrompt !== undefined) {
+        await this.verifyTaskIdentity(message, operationSignal);
+      }
       this.requireActiveAccount(message);
       operationSignal.throwIfAborted();
+      beforeSend?.();
       const result = await this.request(`${accountPath}/sends`, {
         kind, threadId: destination, sourceId,
         ...(kind === 'image' ? { imageQuality: 'original' } : {})
@@ -1660,13 +1736,14 @@ export class WechatMessagerAdapter implements MessagerAdapter {
 
   /** Sends text and waits for the daemon to accept it; uncertain sends are never repeated. */
   private async sendText(message: IncomingMessage, account: string, accountPath: string, destination: string,
-    text: string, quoteMessageId?: string, signal?: AbortSignal): Promise<void> {
+    text: string, quoteMessageId?: string, signal?: AbortSignal, beforeSend?: () => void): Promise<void> {
     // Resolve the selected snapshot ID locally. Never forward model-supplied native IDs.
     const target = quoteMessageId && destination === message.channel
       ? (message.messages ?? [message]).find(source => source.id === quoteMessageId)?.quoteTarget : undefined;
     const quote = target?.threadId === destination && quoteMessageId === `message:${target.messageId}`
       ? { messageId: target.messageId, serverId: target.serverId } : undefined;
     await this.runSend(message, 'send', 'send', destination, async (operationSignal) => {
+      beforeSend?.();
       const result = await this.request(`${accountPath}/sends`,
         { threadId: destination, text, quote }, operationSignal, { 'Idempotency-Key': randomUUID() });
       const intent = this.parseSendIntent(result, account, destination);
@@ -1683,8 +1760,14 @@ export class WechatMessagerAdapter implements MessagerAdapter {
           return { id: next.id, state: next.state, ...(next.errorCode === undefined ? {} : { detail: next.errorCode }) };
         },
         cancel: async () => {
-          await this.request(`${accountPath}/sends/${encodeURIComponent(intent.id)}/cancel`, {},
+          const result = await this.request(`${accountPath}/sends/${encodeURIComponent(intent.id)}/cancel`, {},
             AbortSignal.timeout(WECHAT_SEND_CANCEL_TIMEOUT_MS));
+          // Only a matching send intent can rule out a later command echo.
+          if (message.command && isRecord(result) && result.id === intent.id) {
+            const next = this.parseSendIntent(result, account, destination);
+            return { state: next.state, detail: next.errorCode };
+          }
+          return undefined;
         }
       };
     }, signal);
@@ -1762,19 +1845,28 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     const timer = setTimeout(cancel, WECHAT_SEND_TIMEOUT_MS);
     let handle: SendHandle | undefined;
     let pending: PendingSend | undefined;
-    let terminal = false;
+    let submissionStarted = false;
+    let terminal: string | undefined;
     try {
+      // Each text, caption or upload is a separate operation and may follow a long generation.
+      if (message.taskPrompt !== undefined || message.command !== undefined) {
+        await this.verifyTaskIdentity(message, controller.signal);
+        this.requireActiveAccount(message);
+      }
       controller.signal.throwIfAborted();
+      submissionStarted = true;
       handle = await submit(controller.signal);
+      if (TERMINAL_STATES.has(handle.state)) {
+        terminal = handle.state;
+      }
       // A submission response may already be terminal; fence it like any stream update.
       this.requireActiveAccount(message);
       controller.signal.throwIfAborted();
       if (handle.state === 'accepted') {
         return;
       }
-      if (TERMINAL_STATES.has(handle.state)) {
-        terminal = true;
-        throw this.sendFailure(label, handle.id, handle.state, handle.detail);
+      if (terminal !== undefined) {
+        throw this.sendFailure(label, handle.id, terminal, handle.detail);
       }
       pending = this.registerPending(message, label, family, threadId, handle);
       const outcome = this.waitForOutcome(pending, controller.signal);
@@ -1783,28 +1875,46 @@ export class WechatMessagerAdapter implements MessagerAdapter {
         this.reconcileOne(pending);
       }
       const result = await outcome;
+      if (TERMINAL_STATES.has(result.state)) {
+        terminal = result.state;
+      }
       // A switch or deadline during the wait must not turn a stale result into confirmation.
       this.requireActiveAccount(message);
       controller.signal.throwIfAborted();
       if (result.state === 'accepted') {
         return;
       }
-      terminal = true;
       throw this.sendFailure(label, pending.id, result.state, result.detail);
     } catch (error) {
       if (handle !== undefined && !terminal) {
-        try {
-          await handle.cancel();
-        } catch (cancelError) {
-          console.warn(`[wechat] unable to cancel ${label} ${handle.id}:`,
+        const { id } = handle;
+        const cancellation = await handle.cancel().catch((cancelError: unknown) => {
+          console.warn(`[wechat] unable to cancel ${label} ${id}:`,
             cancelError instanceof Error ? cancelError.message : cancelError);
+        });
+        // The deadline rejects the waiter, but a matching event can still settle
+        // the send while the cancellation request is in flight.
+        const outcome = pending?.outcome ?? cancellation;
+        if (outcome?.state === 'accepted') {
+          terminal = 'accepted';
+        }
+        if (message.command && outcome && (outcome.state === 'cancelled' || outcome.state === 'failed')) {
+          throw this.sendFailure(label, id, outcome.state, outcome.detail);
         }
       }
-      if (controller.signal.aborted) {
-        throw new Error(`WeChat ${label} ${handle?.id ?? ''} cancelled or exceeded ` +
-          `${WECHAT_SEND_TIMEOUT_MS} ms; delivery may be unconfirmed and will not be retried.`);
+      const failure = controller.signal.aborted
+        ? new Error(`WeChat ${label} ${handle?.id ?? ''} cancelled or exceeded ` +
+          `${WECHAT_SEND_TIMEOUT_MS} ms; delivery may be unconfirmed and will not be retried.`)
+        : error;
+      // After a POST starts, a lost response or needs_review can still be followed by a self echo.
+      const rejected = error instanceof WechatRequestError && error.status >= 400 && error.status < 500 &&
+        error.status !== 408 && error.status !== 409;
+      if (message.command && submissionStarted && !rejected && (!terminal || terminal === 'needs_review' || terminal === 'accepted')) {
+        const watch = handle && terminal !== 'accepted' && family === 'send'
+          ? this.watchCommandFailure(message, threadId, handle.id) : undefined;
+        throw new UnconfirmedDeliveryError(failure instanceof Error ? failure.message : String(failure), { cause: failure }, watch);
       }
-      throw error;
+      throw failure;
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', cancel);
@@ -1838,8 +1948,6 @@ export class WechatMessagerAdapter implements MessagerAdapter {
       account: this.accountId,
       username: this.selfUsername,
       threadId,
-      state: handle.state,
-      ...(handle.detail === undefined ? {} : { detail: handle.detail }),
       settled: false,
       read: handle.read,
       resolve: () => {},
@@ -1871,16 +1979,8 @@ export class WechatMessagerAdapter implements MessagerAdapter {
    * status read that finishes after a newer SSE update can never override it.
    */
   private applyOutcome(pending: PendingSend, state: string, detail?: string): void {
-    if (pending.settled) {
-      return;
-    }
     if (state === 'accepted' || TERMINAL_STATES.has(state)) {
       this.settlePending(pending, { state, ...(detail === undefined ? {} : { detail }) });
-      return;
-    }
-    pending.state = state;
-    if (detail !== undefined) {
-      pending.detail = detail;
     }
   }
 
@@ -1889,6 +1989,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
       return;
     }
     pending.settled = true;
+    pending.outcome = outcome;
     this.pending.delete(pending.key);
     pending.reconcile?.abort();
     pending.cleanup?.();

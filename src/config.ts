@@ -2,6 +2,7 @@ import { ContextLimits, ContextOverrides, DEFAULT_TOKEN_USAGE_MODE, resolveConte
 import { DEFAULT_IMAGE_SIZE, MIN_MEMORY_TOKEN_LIMIT, MAX_VIDEO_FRAMES_PER_MINUTE } from './limit';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
+import { Cron } from 'croner';
 import { hasFilter, listFilters } from './filters/registry';
 import { hasMessager, listMessagers } from './messagers/registry';
 import { parseModelReference } from './models/reference';
@@ -18,6 +19,15 @@ export interface ModelReplierSpec {
   maxVideoFramesPerMinute?: number;
 }
 
+export interface MessagerTask {
+  name: string;
+  chatId: string;
+  prompt: string;
+  cron: string;
+  /** Hours of inactivity required at the scheduled time. Zero disables the check. */
+  silentChatOnly?: number;
+}
+
 export interface MessagerSpec {
   /** Registered messager name, e.g. `wechat`. */
   name: string;
@@ -29,6 +39,8 @@ export interface MessagerSpec {
   memoryTokenLimit?: number;
   /** Sender ID authorized to query server status in a direct chat. */
   mainAccount?: string;
+  /** Operator prompts scheduled for specific conversation IDs. */
+  tasks?: readonly MessagerTask[];
   /** Local names or { type } objects; omitted enables all built-ins, [] disables them. */
   localTools?: readonly LocalToolSpec[];
   /** Hosted type strings or definition objects; omitted or [] disables hosted tools. */
@@ -264,6 +276,52 @@ function imageDimensionLimit(value: unknown, fallback: number, where: string): n
   }
 }
 
+/** Parse recurring schedules only. Croner also accepts one-off ISO timestamps. */
+export function taskSchedule(cron: string): Cron {
+  const job = new Cron(cron, { mode: '5-or-6-parts' });
+  if (!job.getPattern() || !job.nextRun()) {
+    throw new Error('Expected a recurring cron expression with a future run.');
+  }
+  return job;
+}
+
+function parseTasks(value: unknown, where: string): MessagerTask[] | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(value)) {
+    throw new ConfigError(`${where} must be an array.`);
+  }
+  return value.map((item, index) => {
+    const location = `${where}[${index}]`;
+    if (!isRecord(item)) {
+      throw new ConfigError(`${location} must be an object.`);
+    }
+    warnUnknownKeys(item, ['name', 'chatId', 'prompt', 'cron', 'silentChatOnly'], location);
+    const field = (key: string) => {
+      const text = item[key];
+      if (!isString(text) || !text.trim()) {
+        throw new ConfigError(`${location}.${key} must be a non-empty string.`);
+      }
+      return text.trim();
+    };
+    const silentChatOnly = item.silentChatOnly;
+    if (silentChatOnly !== undefined && (!isNumber(silentChatOnly) || !Number.isFinite(silentChatOnly) || silentChatOnly < 0)) {
+      throw new ConfigError(`${location}.silentChatOnly must be a non-negative number of hours.`);
+    }
+    const task = {
+      name: field('name'), chatId: field('chatId'), prompt: field('prompt'), cron: field('cron'),
+      ...(silentChatOnly === undefined ? {} : { silentChatOnly })
+    };
+    try {
+      taskSchedule(task.cron);
+    } catch (error) {
+      throw new ConfigError(`${location}.cron: ${(error as Error).message}`);
+    }
+    return task;
+  });
+}
+
 /** Parses the chat transport and its bound reply model. */
 function parseMessagerSpec(value: unknown, where: string, limits: ContextLimits): MessagerSpec {
   if (!isRecord(value)) {
@@ -278,7 +336,7 @@ function parseMessagerSpec(value: unknown, where: string, limits: ContextLimits)
   if (Object.hasOwn(value, 'imageGenModel') || Object.hasOwn(value, 'maxImageEditRefs')) {
     throw new ConfigError(`Move ${where}.imageGenModel and maxImageEditRefs into a chat-level imageGen object with type "model", model and optional maxEditRefs. For hosted generation, remove these fields.`);
   }
-  warnUnknownKeys(value, ['name', 'replier', 'persona', 'memoryTokenLimit', 'mainAccount', 'localTools', 'apiTools',
+  warnUnknownKeys(value, ['name', 'replier', 'persona', 'memoryTokenLimit', 'mainAccount', 'tasks', 'localTools', 'apiTools',
     'imageWidthLimit', 'imageHeightLimit', 'dailyImageGenLimit', 'weeklyImageGenLimit', 'options'], where);
   if (!isString(value.name) || !value.name.trim()) {
     throw new ConfigError(`${where}: "name" must be a non-empty registered messager name.`);
@@ -334,6 +392,7 @@ function parseMessagerSpec(value: unknown, where: string, limits: ContextLimits)
     }
   }
   return { name, replier: parseReplier(value.replier, `${where}.replier`), persona,
+    tasks: parseTasks(value.tasks, `${where}.tasks`),
     memoryTokenLimit: memoryTokenLimit as number | undefined, mainAccount, options, localTools, apiTools,
     imageWidthLimit, imageHeightLimit, ...imageGenLimits };
 }

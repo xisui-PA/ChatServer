@@ -316,6 +316,20 @@ test('WeChat voice upload stages bytes and completes on job.updated with one rec
   assert.equal(urls.filter(url => url.endsWith('/sends')).length, 1);
 });
 
+test('a manual answer during voice upload prevents submission of the stale media job', async t => {
+  const transport = adapter();
+  let superseded = false;
+  t.mock.method(transport, 'upload', async () => {
+    superseded = true;
+    return upload.id;
+  });
+  const request = t.mock.method(transport, 'request', async () => job('accepted'));
+  await assert.rejects(transport.reply(message, { text: 'Answer', voice: true, audio: wav() }, undefined, () => {
+    if (superseded) throw new Error('superseded');
+  }), /superseded/);
+  assert.equal(request.mock.callCount(), 0);
+});
+
 test('uncertain media jobs are not read, cancelled, or followed by a text fallback', async (t) => {
   const transport = adapter();
   let uploads = 0;

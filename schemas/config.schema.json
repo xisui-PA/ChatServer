@@ -245,6 +245,31 @@
             }
           ]
         },
+        "tasks": {
+          "type": "array",
+          "description": "Scheduled prompts delivered to individual chats while the server is running.",
+          "default": [],
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "chatId", "prompt", "cron"],
+            "properties": {
+              "name": { "$ref": "#/definitions/nonEmptyString" },
+              "chatId": { "$ref": "#/definitions/nonEmptyString" },
+              "prompt": { "$ref": "#/definitions/nonEmptyString" },
+              "silentChatOnly": {
+                "type": "number",
+                "minimum": 0,
+                "default": 0,
+                "description": "Run only if the last chat message is older than this many hours at the scheduled time. Zero disables the check."
+              },
+              "cron": {
+                "description": "Server-local cron schedule, with optional leading seconds. For example, 0 21 * * * runs daily at 21:00.",
+                "allOf": [{ "$ref": "#/definitions/nonEmptyString" }]
+              }
+            }
+          }
+        },
         "localTools": {
           "type": "array",
           "description": "Application-managed tools, selected by name strings or objects containing only type. Omit to enable all built-ins; [] disables local tools. read_image and read_video enable conversation image/frame caching and visual lookup for replies and model filters. Duplicate types are deduplicated.",
