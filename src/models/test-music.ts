@@ -1,10 +1,12 @@
-import { promises as fs } from 'node:fs';
+import { existsSync, promises as fs } from 'node:fs';
 import path from 'node:path';
+import { loadConfig } from '../config';
 import { MAX_MUSIC_DURATION_SECONDS } from '../limit';
 import { CliError, hasFlag, optionalValue } from './cli-support';
 import { checkOutput, loadTestModel, parseCommandOptions } from './command-support';
 import { randomMediaSeed } from './media-generation';
 import { createMusic, musicDurationSeconds } from './music-client';
+import { parseWav } from './voice-synthesizer';
 
 export const TEST_MUSIC_HELP = `Usage: chatserver-models test-music --provider <name> --name <name> [options]
 
@@ -19,12 +21,31 @@ Generate a WAV track with mlx-serve via POST /v1/audio/music-generations.
   --output <file.wav>           Destination (default music-test.wav)
   --seed <integer>              Fixed nonnegative seed
   --random-seed                 Generate a fresh seed
-  --audio-conversion-cmd <cmd>  Convert the result using {input} and {output}
+  --audio-conversion-cmd <cmd>  Override music.audioConversionCmd using {input} and {output}
+  --no-audio-conversion         Save the original WAV without running a converter
   --force                       Allow overwriting an existing output file
   --timeout <ms>                Provider request deadline
   --config_dir <dir>            Config folder
   -h, --help                    Show this help
+
+By default, runs the trusted music.audioConversionCmd from config.json for the
+selected provider and model ID. If matching chats disagree, choose a flag above.
 `;
+
+async function configuredConversion(configDir: string, reference: string): Promise<string | undefined> {
+  if (!existsSync(path.join(configDir, 'config.json'))) {
+    return undefined;
+  }
+  const { values } = await loadConfig(configDir);
+  const commands = new Set(values.chats
+    .filter(chat => chat.music?.model === reference)
+    .map(chat => chat.music?.audioConversionCmd));
+  if (commands.size > 1) {
+    throw new CliError(`Chats using ${reference} have different music.audioConversionCmd settings. ` +
+      'Specify --audio-conversion-cmd or --no-audio-conversion.');
+  }
+  return commands.values().next().value;
+}
 
 /** Test one generation without sending to a chat. */
 export async function runTestMusic(argv: string[]): Promise<void> {
@@ -33,7 +54,7 @@ export async function runTestMusic(argv: string[]): Promise<void> {
       '--audio-conversion-cmd': 'conversion', '--lyrics': 'lyrics',
       '--duration-seconds': 'duration', '--vocal-language': 'language',
       '--seed': 'seed', '--timeout': 'timeout' },
-    booleanFlags: { '--force': 'force', '--random-seed': 'randomSeed' }
+    booleanFlags: { '--force': 'force', '--random-seed': 'randomSeed', '--no-audio-conversion': 'noConversion' }
   });
   if (hasFlag(cli, 'help')) {
     console.log(TEST_MUSIC_HELP);
@@ -52,8 +73,12 @@ export async function runTestMusic(argv: string[]): Promise<void> {
     throw new CliError('Choose either --seed with a nonnegative safe integer or --random-seed.');
   }
   const seed = fixed !== undefined ? Number(fixed) : random ? randomMediaSeed() : undefined;
-  const audioConversionCmd = optionalValue(cli, 'conversion');
-  if (audioConversionCmd !== undefined && (!audioConversionCmd.includes('{input}') || !audioConversionCmd.includes('{output}'))) {
+  const override = optionalValue(cli, 'conversion');
+  const skip = hasFlag(cli, 'noConversion');
+  if (override !== undefined && skip) {
+    throw new CliError('Choose either --audio-conversion-cmd or --no-audio-conversion.');
+  }
+  if (override !== undefined && (!override.includes('{input}') || !override.includes('{output}'))) {
     throw new CliError('--audio-conversion-cmd must contain {input} and {output}.');
   }
   const output = path.resolve(optionalValue(cli, 'output') ?? 'music-test.wav');
@@ -66,10 +91,15 @@ export async function runTestMusic(argv: string[]): Promise<void> {
   if (!prompt.trim()) {
     throw new CliError('--prompt must be nonempty.');
   }
-  const { endpoint, provider, model } = await loadTestModel(cli);
-  console.error(`Testing music with ${provider.provider}/${model.id} via mlx-serve` +
+  const { configDir, endpoint, provider, model } = await loadTestModel(cli);
+  const reference = `${provider.provider}/${model.id}`;
+  const audioConversionCmd = skip ? undefined : override ?? await configuredConversion(configDir, reference);
+  const conversion = override ? '--audio-conversion-cmd' : audioConversionCmd ? 'config.json' : 'off';
+  console.error(`Testing music with ${reference} via mlx-serve, conversion=${conversion}` +
     (seed === undefined ? '' : `, seed=${seed}`));
   const audio = await createMusic({ ...endpoint, prompt, lyrics, durationSeconds, vocalLanguage, seed, audioConversionCmd });
   await fs.writeFile(output, audio.data, { flag: force ? 'w' : 'wx', mode: 0o600 });
-  console.log(`Saved music to ${output} (${audio.data.byteLength} bytes).`);
+  const { sampleRate, channels, bits, encoding } = parseWav(audio, 'Music tester');
+  console.log(`Saved music to ${output} (${sampleRate} Hz, ${channels === 1 ? 'mono' : channels + ' channels'}, ` +
+    `${bits}-bit ${encoding === 1 ? 'PCM' : 'float'}, ${audio.data.byteLength} bytes).`);
 }

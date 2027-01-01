@@ -5,7 +5,7 @@ import { SpeechModel } from './speech-client';
 
 /** Validate the sample layout without changing the recording. */
 export function parseWav(audio: AudioFile, source: string) {
-  const wav = Buffer.from(audio.data);
+  const wav = Buffer.isBuffer(audio.data) ? audio.data : Buffer.from(audio.data);
   const invalid = () => new Error(`${source} must return a valid, uncompressed PCM or float WAV file.`);
   if (wav.length < 44 || wav.length > MAX_MEDIA_BYTES || wav.toString('ascii', 0, 4) !== 'RIFF' ||
     wav.toString('ascii', 8, 12) !== 'WAVE') {
@@ -51,7 +51,7 @@ export function parseWav(audio: AudioFile, source: string) {
     !(encoding === 1 && [8, 16, 24, 32].includes(bits) || encoding === 3 && [32, 64].includes(bits))) {
     throw invalid();
   }
-  return { format, samples, encoding, bits, frameBytes, sampleRate };
+  return { format, samples, encoding, bits, channels, frameBytes, sampleRate };
 }
 
 /** Adds actual silence to PCM/float WAV samples, independently at either end. */

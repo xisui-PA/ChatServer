@@ -349,10 +349,11 @@ npm run model:test-image-edit -- --config_dir ./chatserver-config --provider art
 
 每条回复最多发起一次音乐请求。时长可设为 10 至 60 秒的整数，默认 60 秒。原始 WAV 和转换后的文件均不得超过 60 秒和 25 MiB。微信以语音消息发送音乐，无需 TTS。若服务商提供引用链接，微信会在音乐之后另发一条文字消息。文字记忆中仅记录已发送音乐的标记。请为聊天和音乐服务商都预留足够的模型加载与生成时间。
 
-测试命令使用模型的命令行别名，参数独立于聊天配置。可选参数包括 `--lyrics`、`--vocal-language`、`--seed` 或 `--random-seed`，以及 `--audio-conversion-cmd`。
+测试命令使用模型的命令行别名，根据服务商和实际模型 ID 匹配 `config.json` 中的 `music.audioConversionCmd`。转换命令在本机执行，请使用可信的配置目录。若多个匹配的聊天配置使用不同的转换设置，请用 `--audio-conversion-cmd` 指定命令，或用 `--no-audio-conversion` 保存原始 WAV。这两个参数均可覆盖聊天配置。测试命令会显示转换设置的来源及保存的 WAV 格式。歌词、语言和种子可用 `--lyrics`、`--vocal-language`、`--seed` 或 `--random-seed` 单独指定。
 
 ```sh
 npm run model:test-music -- --config_dir ./chatserver-config --provider mlx --name my-music-model --prompt "Warm acoustic guitar, relaxed instrumental" --duration-seconds 30 --output ./music.wav
+npm run model:test-music -- --config_dir ./chatserver-config --provider mlx --name my-music-model --audio-conversion-cmd "ffmpeg -nostdin -y -i {input} -ar 16000 -ac 1 -c:a pcm_s16le {output}" --output ./mono.wav
 ```
 
 ### 生成和编辑图片

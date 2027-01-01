@@ -627,12 +627,18 @@ TTS, followed by a separate text message if the provider supplied citation links
 Text memory stores a marker for the delivered track. Allow enough time for
 model loading and generation in both the music and chat provider timeouts.
 
-Test with the model's CLI alias. The tester uses independent settings. Optional
-flags include `--lyrics`, `--vocal-language`, `--seed` or `--random-seed`, and
-`--audio-conversion-cmd`.
+Test with the model's CLI alias. The tester resolves it to the provider and model
+ID, then runs the matching `music.audioConversionCmd` from `config.json` if set.
+Use a trusted config directory because this command runs locally. If matching
+chats disagree about conversion, choose `--audio-conversion-cmd` to specify a
+command or `--no-audio-conversion` to save the original WAV. Either flag
+overrides the chat settings. The tester reports the conversion source and the
+saved WAV format. Set lyrics, language and seed separately with `--lyrics`,
+`--vocal-language`, `--seed` or `--random-seed`.
 
 ```sh
 npm run model:test-music -- --config_dir ./chatserver-config --provider mlx --name my-music-model --prompt "Warm acoustic guitar, relaxed instrumental" --duration-seconds 30 --output ./music.wav
+npm run model:test-music -- --config_dir ./chatserver-config --provider mlx --name my-music-model --audio-conversion-cmd "ffmpeg -nostdin -y -i {input} -ar 16000 -ac 1 -c:a pcm_s16le {output}" --output ./mono.wav
 ```
 
 ### Image generation and editing

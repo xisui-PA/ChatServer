@@ -118,7 +118,7 @@ export async function existingApiKey(provider: ProviderConfig): Promise<string> 
 
 /** Resolves the same model alias, provider key, and timeout for every model-test command. */
 export async function loadTestModel(cli: CommandLine): Promise<{
-  provider: ProviderConfig; model: ModelEntry; endpoint: ModelEndpoint & { timeoutMs: number };
+  configDir: string; provider: ProviderConfig; model: ModelEntry; endpoint: ModelEndpoint & { timeoutMs: number };
 }> {
   const configDir = resolveConfigDir(optionalValue(cli, 'configDir'));
   const providerName = requireValue(cli, 'provider', '--provider');
@@ -128,7 +128,7 @@ export async function loadTestModel(cli: CommandLine): Promise<{
   const timeoutMs = modelTimeoutOption(optionalValue(cli, 'timeout'), provider.timeoutMs ?? DEFAULT_MODEL_TIMEOUT_MS);
   const apiKey = await existingApiKey(provider);
   const dispatcher = createModelDispatcher(file.providers, timeoutMs);
-  return { provider, model, endpoint: { baseUrl: provider.baseUrl, model: model.id, apiKey, timeoutMs, dispatcher } };
+  return { configDir, provider, model, endpoint: { baseUrl: provider.baseUrl, model: model.id, apiKey, timeoutMs, dispatcher } };
 }
 
 /** Check destinations before a billable request. Exclusive writes also guard creation races. */

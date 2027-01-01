@@ -337,6 +337,35 @@ test('failed music delivery still rejects the reply and skips the citations', as
   assert.equal(links.mock.callCount(), 0);
 });
 
+test('tester resolves conversion by provider and model ID and lets CLI flags override chat settings', async t => {
+  const { dir, args } = await fixture(t);
+  const file = path.join(dir, 'track.wav');
+  const script = path.join(dir, 'convert.cjs');
+  await fs.writeFile(script, "const fs = require('fs'); const b = fs.readFileSync(process.argv[2]); b[44] = Number(process.argv[4]); fs.writeFileSync(process.argv[3], b);");
+  const command = value => `"${process.execPath}" "${script}" {input} {output} ${value}`;
+  const chat = (model, audioConversionCmd) => ({
+    messager: { name: 'wechat', replier: 'chat/reply' },
+    stt: { type: 'model', model, audioConversionCmd: command(3) },
+    music: { type: 'model', model, audioConversionCmd }
+  });
+  const configure = (...chats) => fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ chats }));
+  const run = async (...flags) => {
+    await runTestMusic([...args, '--output', file, '--force', ...flags]);
+    return (await fs.readFile(file))[44];
+  };
+  const fetch = t.mock.method(globalThis, 'fetch', async () => response());
+  await configure(chat('other/track', command(2)), chat('sound/alias', command(2)));
+  assert.equal(await run(), 0);
+  await configure(chat('sound/track', command(1)), chat('sound/track', command(1)));
+  assert.equal(await run(), 1);
+  await configure(chat('sound/track', command(1)), chat('sound/track', undefined));
+  await assert.rejects(run(), /different music.audioConversionCmd/);
+  await assert.rejects(run('--no-audio-conversion', '--audio-conversion-cmd', command(2)), /either/);
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(await run('--audio-conversion-cmd', command(2)), 2);
+  assert.equal(await run('--no-audio-conversion'), 0);
+});
+
 test('tester saves converted mlx-serve WAV, supports vocals and guards existing files', async t => {
   const { dir, args } = await fixture(t);
   const file = path.join(dir, 'track.wav');
