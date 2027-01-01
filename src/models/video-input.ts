@@ -1,8 +1,9 @@
 import { CachedImage } from '../conversations/image-store';
 import { MAX_VIDEO_FRAMES_PER_MINUTE, MEMORY_RETENTION_MS } from '../limit';
-import { ConversationMessage, IncomingMessage, IncomingVideo, VideoLoadResult } from '../messagers/interface';
+import { ConversationMessage, IncomingMessage, IncomingVideo, snapshotSources, VideoLoadResult } from '../messagers/interface';
 import { loadVideoFrames, validateVideoFrameRate, validateVideoTimestamp, VideoFrameOptions, videoFrameId, videoFrameTimestamps, VideoVisualBounds } from './video-frames';
 import { videoFrameCost, videoTokenBudget } from './video-budget';
+import type { VideoTranscript } from './video-transcript';
 
 export interface ConversationVideoFrames extends VideoVisualBounds {
   durationSeconds: number;
@@ -15,19 +16,34 @@ interface VideoInputSource extends Partial<VideoVisualBounds> {
   durationSeconds?: number;
 }
 
-const sources = new WeakMap<IncomingMessage, Map<string, Promise<VideoInputSource | undefined>>>();
+interface VideoTurn {
+  sources: Map<string, Promise<VideoInputSource | undefined>>;
+  transcripts: Map<string, Promise<VideoTranscript>>;
+}
+
+const turns = new WeakMap<IncomingMessage, VideoTurn>();
 const selections = new WeakMap<IncomingMessage, Map<string, Promise<ConversationVideoFrames | undefined>>>();
 
-export async function resolveVideoSource(message: IncomingMessage, videoId: string): Promise<VideoInputSource | undefined> {
-  let resolved = sources.get(message);
-  if (!resolved) {
-    resolved = new Map();
-    sources.set(message, resolved);
+export function videoTurn(message: IncomingMessage): VideoTurn {
+  let turn = turns.get(message);
+  if (!turn) {
+    turn = { sources: new Map(), transcripts: new Map() };
+    turns.set(message, turn);
   }
+  return turn;
+}
+
+/** Frame selections stay separate so newly granted image access can persist frames for edits. */
+export function shareVideoTurn(message: IncomingMessage, reply: IncomingMessage): void {
+  turns.set(reply, videoTurn(message));
+}
+
+export async function resolveVideoSource(message: IncomingMessage, videoId: string): Promise<VideoInputSource | undefined> {
+  const resolved = videoTurn(message).sources;
   let source = resolved.get(videoId);
   if (!source) {
     source = (async () => {
-      const current = (message.messages ?? [message]).find((source) => source.video?.id === videoId);
+      const current = snapshotSources(message).find((source) => source.video?.id === videoId);
       if (!message.videoAccess) {
         return current?.video ? { source: { ...current, video: sharedVideo(current.video) } } : undefined;
       }
@@ -50,7 +66,7 @@ export async function resolveVideoSource(message: IncomingMessage, videoId: stri
       }
     })();
     resolved.set(videoId, source);
-    source.catch(() => resolved?.delete(videoId));
+    source.catch(() => resolved.delete(videoId));
   }
   return source;
 }

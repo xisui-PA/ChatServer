@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_MODEL_TIMEOUT_MS, MAX_TTS_INPUT_CHARS } from '../limit';
 import { CliError, hasFlag, optionalValue } from './cli-support';
-import { loadTestModel, parseCommandOptions } from './command-support';
+import { checkOutput, loadTestModel, parseCommandOptions } from './command-support';
 import { createSpeech } from './speech-client';
 import { padVoiceAudio } from './voice-synthesizer';
 import { withModelRetries } from './retry';
@@ -55,26 +55,6 @@ function speechOptions(encoded?: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-/** Catches invalid destinations before synthesis; exclusive writes also guard creation races. */
-async function checkOutput(output: string, force: boolean): Promise<void> {
-  if (!(await fs.stat(path.dirname(output))).isDirectory()) {
-    throw new CliError('The output directory must already exist.');
-  }
-  try {
-    const stat = await fs.lstat(output);
-    if (!stat.isFile()) {
-      throw new CliError('The output path must be a regular file.');
-    }
-    if (!force) {
-      throw new CliError(`Output file already exists: ${output}. Use --force to overwrite it.`);
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw error;
-    }
-  }
-}
-
 /** Exercises real speech synthesis and the same padding used for WeChat voice replies. */
 export async function runTestTts(argv: string[]): Promise<void> {
   const cli = parseCommandOptions(argv, {
@@ -108,10 +88,10 @@ export async function runTestTts(argv: string[]): Promise<void> {
   const output = path.resolve(outputOption);
   const force = hasFlag(cli, 'force');
   await checkOutput(output, force);
-  const { provider, model, apiKey, timeoutMs } = await loadTestModel(cli);
+  const { provider, model, endpoint } = await loadTestModel(cli);
   console.error(`Testing TTS ${model.name} (${model.id}) via ${provider.provider}...`);
   const audio = padVoiceAudio(await withModelRetries(() => createSpeech({
-    baseUrl: provider.baseUrl, model: model.id, apiKey, timeoutMs, text, options
+    ...endpoint, text, options
   })));
   await fs.writeFile(output, audio.data, { flag: force ? 'w' : 'wx', mode: 0o600 });
   console.log(`Saved speech to ${output} (${audio.data.byteLength} bytes, including random padding).`);

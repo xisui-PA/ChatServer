@@ -5,16 +5,17 @@ import { runRemove } from './remove';
 import { runTest } from './test';
 import { runTestStt } from './test-stt';
 import { runTestTts } from './test-tts';
+import { runTestImageGen, runTestImageEdit } from './test-image';
 import { runUpdate } from './update';
 
-const COMMANDS = ['add', 'test', 'test-stt', 'test-tts', 'list', 'update', 'remove'];
+const COMMANDS = ['add', 'test', 'test-stt', 'test-tts', 'test-image-gen', 'test-image-edit', 'list', 'update', 'remove'];
 
 /**
  * General help text.
  */
 const HELP_TEXT = `Usage: chatserver-models <command> [options]
 
-Manage OpenAI-compatible chat, speech-to-text, and text-to-speech models. Provider details live in
+Manage OpenAI-compatible chat, speech, and image models. Provider details live in
 <config_dir>/models.json; each provider's API key lives in the OS credential manager
 under the provider name.
 
@@ -23,6 +24,8 @@ Commands:
   test           Send a prompt to a configured model
   test-stt       Transcribe a local audio file with a configured model
   test-tts       Synthesize test speech and save a padded WAV file
+  test-image-gen Generate an image and save it locally
+  test-image-edit Generate an image first, then edit it and save both images
   list           List configured providers and models
   update         Edit provider/model settings (guided editor without edits)
   remove         Remove a model (and its provider once empty)
@@ -58,6 +61,12 @@ async function main(): Promise<void> {
       return;
     case 'test-tts':
       await runTestTts(rest);
+      return;
+    case 'test-image-gen':
+      await runTestImageGen(rest);
+      return;
+    case 'test-image-edit':
+      await runTestImageEdit(rest);
       return;
     case 'list':
       await runList(rest);

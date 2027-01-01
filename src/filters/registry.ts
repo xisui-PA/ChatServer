@@ -24,6 +24,7 @@ export interface FilterFactoryContext {
   signal?: AbortSignal;
   /** Whether the reply pipeline can generate images using its provider. */
   imageGenerationEnabled?: boolean;
+  maxImageEditRefs?: number;
   maxVideoFramesPerMinute?: number;
 }
 
@@ -147,5 +148,6 @@ registerFilter('model', (options, context) => {
     }
   }
   const instructions = stringOption(options, 'instructions', 'model filter');
-  return new ModelFilter(context.model, instructions, context.signal, context.modelReference, context.imageGenerationEnabled, context.maxVideoFramesPerMinute);
+  return new ModelFilter(context.model, instructions, context.signal, context.modelReference, context.imageGenerationEnabled,
+    context.maxVideoFramesPerMinute, context.maxImageEditRefs);
 });

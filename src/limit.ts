@@ -84,6 +84,8 @@ export const DEFAULT_IMAGE_SIZE = {
 export const DEFAULT_WEEKLY_IMAGE_GEN_LIMIT = 70;
 /** Maximum decoded bytes in one received image. */
 export const MAX_IMAGE_BYTES = 5 * 1_024 * 1_024;
+/** Bound PNG inflation even when custom dimensions allow very large rasters. */
+export const MAX_PNG_SCANLINE_BYTES = 128 * 1_024 * 1_024;
 /** Maximum base64 characters encoding an allowed image. */
 export const MAX_ENCODED_IMAGE_BYTES = 4 * Math.ceil(MAX_IMAGE_BYTES / 3);
 /** Shared byte cap for a video playback copy, audio recording, or converted audio file. */

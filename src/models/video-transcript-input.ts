@@ -1,10 +1,8 @@
 import { IncomingMessage } from '../messagers/interface';
 import { VIDEO_TRANSCRIPT_TOKENS } from '../limit';
-import { resolveVideoSource } from './video-input';
+import { resolveVideoSource, videoTurn } from './video-input';
 import { validateVideoTimestamp } from './video-frames';
 import { transcriptPage, VideoTranscript, VideoTranscriptPage } from './video-transcript';
-
-const transcripts = new WeakMap<IncomingMessage, Map<string, Promise<VideoTranscript>>>();
 
 /** Cached transcription remains text data associated with its original video and source message. */
 export async function readVideoTranscript(
@@ -22,11 +20,7 @@ export async function readVideoTranscript(
     }
     return transcriptPage({ status: 'disabled', segments: [] }, videoId, '', timestampSeconds, undefined, tokenBudget);
   }
-  let work = transcripts.get(message);
-  if (!work) {
-    work = new Map();
-    transcripts.set(message, work);
-  }
+  const work = videoTurn(message).transcripts;
   let pending = work.get(videoId);
   if (!pending) {
     pending = (async () => {

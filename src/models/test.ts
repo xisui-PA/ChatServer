@@ -47,18 +47,12 @@ export async function runTest(argv: string[]): Promise<void> {
     return;
   }
 
-  const { provider, model, apiKey, timeoutMs } = await loadTestModel(cli);
+  const { provider, model, endpoint } = await loadTestModel(cli);
   const prompt = optionalValue(cli, 'prompt') ?? DEFAULT_PROMPT;
 
   console.log(`Testing ${model.name} (${model.id}) via ${provider.provider} at ${provider.baseUrl}...`);
 
-  const result = await withModelRetries(() => createResponse({
-    baseUrl: provider.baseUrl,
-    model: model.id,
-    apiKey,
-    input: prompt,
-    timeoutMs
-  }));
+  const result = await withModelRetries(() => createResponse({ ...endpoint, input: prompt }));
 
   if (hasFlag(cli, 'json')) {
     console.log(JSON.stringify(result.raw, null, 2));

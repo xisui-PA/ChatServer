@@ -15,12 +15,14 @@ import { ChatServerOptions } from './config';
 import { evaluateFilters, FilterAdapter, FilterOutcome } from './filters/interface';
 import { redactIgnoredMetadata, redactIgnoredQuote } from './filters/ignore-sender';
 import { createFilter } from './filters/registry';
-import { ConversationMessage, ImageFile, IncomingMessage, MessagerAdapter, OutgoingMessage } from './messagers/interface';
+import { ConversationMessage, ImageFile, IncomingMessage, MessagerAdapter, OutgoingMessage, snapshotSources } from './messagers/interface';
 import { createMessager } from './messagers/registry';
 import { Replier } from './repliers/interface';
 import { ModelReplier } from './repliers/model';
 import { ModelRegistry } from './models/runtime';
+import { withImageEditAccess } from './models/conversation-input';
 import { createTools } from './tools/registry';
+import { GenerateImageTool } from './tools/generate-image';
 import { ConversationMemoryStore, MemoryCompactor } from './conversations/memory-store';
 import { summaryInstructions } from './conversations/memory-budget';
 import { modelMemory } from './conversations/memory-format';
@@ -33,7 +35,7 @@ import { VoiceTranscriber } from './models/voice-transcriber';
 import { VideoTranscriber } from './models/video-transcriber';
 import { MessagerContextFile } from './messagers/context-file';
 import { VoiceSynthesizer } from './models/voice-synthesizer';
-import { ImageGenerationPolicy } from './models/image-generation';
+import { ImageGenerationPolicy, supportsImageGeneration } from './models/image-generation';
 import { isString } from './type-guards';
 import { createVerboseLog, Trace, traceId, traceMessages } from './verbose-log';
 
@@ -65,6 +67,7 @@ interface ResolvedChat {
   memoryTokenLimit: number;
   compactMemory?: MemoryCompactor;
   imageLookupEnabled?: boolean;
+  imageEditEnabled?: boolean;
   stt?: VoiceTranscriber;
   videoStt?: VideoTranscriber;
   tts?: VoiceSynthesizer;
@@ -78,6 +81,8 @@ interface ConversationState {
   latest: IncomingMessage;
   messages: { revision: number; message: ConversationMessage }[];
   revision: number;
+  /** Last revision explicitly denied by a filter, still buffered as context. */
+  ignoredThrough: number;
   processing: boolean;
   hasPendingMessages: boolean;
   statusRequest?: IncomingMessage;
@@ -193,7 +198,6 @@ export class ChatServer {
       const replier = typeof definition.messager.replier === 'string' ? { model: definition.messager.replier } : definition.messager.replier;
       const memoryTokenLimit = definition.messager.memoryTokenLimit ?? this.limits.memoryTokenLimit;
       const model = models.get(replier.model);
-      const localTools = createTools(definition.messager.localTools, this.limits);
       const options = definition.messager.options ?? {};
       const messager = createMessager(definition.messager.name, options, {
         chatName: name, configDir: this.configDir, mainAccount: definition.messager.mainAccount, trace
@@ -202,13 +206,24 @@ export class ChatServer {
       const scope = () => JSON.stringify([definition.messager.name,
         messager.getAccountScope?.() ?? [options.baseUrl, options.accountId], chatIds]);
       quotaScopes.push(scope);
-      const imageGeneration = new ImageGenerationPolicy(definition.messager, definition.messager.apiTools, this.limits.mode, () => {
+      const imageSettings = { ...definition.messager, imageGen: definition.imageGen };
+      const imageGeneration = new ImageGenerationPolicy(imageSettings, definition.messager.apiTools, this.limits.mode, () => {
         // Only identical routes need an ordinal. Other pipelines can move without inheriting usage.
         const identity = scope();
         const ordinal = quotaScopes.slice(0, index).filter(previous => previous() === identity).length;
         const key = createHash('sha256').update(JSON.stringify([identity, ordinal])).digest('hex');
         return path.join(this.configDir, 'image-generation', `${key}.usage.json`);
+      }, (line, failed) => {
+        const entry = `image_generation ${line}`;
+        trace?.(entry);
+        const write = failed ? console.warn : console.log;
+        write(`[chat:${name}] ${entry}`);
       });
+      const imageTool = imageGeneration.enabled && imageGeneration.model
+        ? new GenerateImageTool(models.getImageModel(imageGeneration.model), imageGeneration) : undefined;
+      const selected = definition.messager.localTools?.filter(tool =>
+        imageGeneration.enabled || (isString(tool) ? tool : tool.type) !== 'image_generation');
+      const localTools = createTools(selected, this.limits, imageTool);
       const speech = definition.stt === undefined ? undefined : {
         ...definition.stt, transcriber: models.getTranscriber(definition.stt.model)
       };
@@ -225,6 +240,7 @@ export class ChatServer {
         ),
         memoryTokenLimit,
         imageLookupEnabled: localTools.some((tool) => ['read_image', 'read_video'].includes(tool.definition.name)),
+        imageEditEnabled: imageTool !== undefined && imageGeneration.maxEditRefs !== 0,
         contextFile: new MessagerContextFile(this.configDir, definition.messager.name),
         tts: definition.tts === undefined ? undefined : new VoiceSynthesizer(
           models.getSynthesizer(definition.tts.model), definition.tts.options
@@ -244,6 +260,7 @@ export class ChatServer {
             model: spec.model === undefined ? undefined : models.get(spec.model),
             modelReference: spec.model,
             imageGenerationEnabled: imageGeneration.enabled,
+            maxImageEditRefs: imageGeneration.maxEditRefs,
             maxVideoFramesPerMinute: spec.maxVideoFramesPerMinute,
             signal: this.shutdown.signal
           })
@@ -264,6 +281,7 @@ export class ChatServer {
       await this.videos.start();
       const references = this.options.chats.flatMap((chat) => [
         typeof chat.messager.replier === 'string' ? chat.messager.replier : chat.messager.replier.model,
+        ...(chat.imageGen && supportsImageGeneration({ ...chat.messager, imageGen: chat.imageGen }) ? [chat.imageGen.model] : []),
         ...(chat.stt === undefined ? [] : [chat.stt.model]),
         ...(chat.tts === undefined ? [] : [chat.tts.model]),
         ...chat.filters.flatMap((filter) => filter.model === undefined ? [] : [filter.model])
@@ -408,7 +426,7 @@ export class ChatServer {
         ? [chat.messager.name, chat.name, thread]
         : [chat.messager.name, identity.account, identity.username, thread]);
       conversation = {
-        chat, memoryKey, latest: message, messages: [], revision: 0,
+        chat, memoryKey, latest: message, messages: [], revision: 0, ignoredThrough: 0,
         processing: false, hasPendingMessages: false, selfRevision: 0, retryAttempts: 0
       };
       this.conversations.set(key, conversation);
@@ -512,27 +530,32 @@ export class ChatServer {
         } else {
           conversation.hasPendingMessages = false;
           const selfRevision = conversation.selfRevision;
-          let messages = conversation.messages.map((entry) => entry.message);
+          const ignored = new Set(conversation.messages.filter(entry => entry.revision <= conversation.ignoredThrough)
+            .map(entry => entry.message));
+          let selected = conversation.messages.map(entry => entry.message);
           const ignoredSenderIds = new Set<string>();
           // Exclusions apply before all decision filters, regardless of their order.
           try {
-            messages = await this.selectMessages(conversation.chat, messages,
+            selected = await this.selectMessages(conversation.chat, selected,
               conversation.latest.channel ?? conversation.latest.senderId, ignoredSenderIds);
           } catch (error) {
             this.filterFailures += 1;
             throw error;
           }
-          const retained = new Set(messages);
+          const retained = new Set(selected);
           conversation.messages = conversation.messages.filter((entry) => entry.revision > revision || retained.has(entry.message));
-          if (ignoredSenderIds.size) {
-            messages = messages.map(message => redactIgnoredQuote(message, ignoredSenderIds));
-          }
-          if (conversation.chat.stt !== undefined) {
-            trace?.('checking voice input');
-            messages = await conversation.chat.stt.transcribe(messages, this.shutdown.signal);
-          } else {
-            messages = messages.filter((source) => source.audio === undefined);
-          }
+          // Split before redaction or transcription can replace or drop a source.
+          const prepare = async (sources: ConversationMessage[]) => {
+            if (ignoredSenderIds.size) {
+              sources = sources.map(message => redactIgnoredQuote(message, ignoredSenderIds));
+            }
+            if (conversation.chat.stt !== undefined) {
+              trace?.('checking voice input');
+              return conversation.chat.stt.transcribe(sources, this.shutdown.signal);
+            }
+            return sources.filter(source => source.audio === undefined);
+          };
+          const messages = await prepare(selected.filter(source => !ignored.has(source)));
           const latestIncoming = [...messages].reverse().find((source) => !source.isSelf);
           if (latestIncoming === undefined) {
             trace?.('no incoming messages after selection');
@@ -544,9 +567,10 @@ export class ChatServer {
             metadata: redactIgnoredMetadata(conversation.latest.metadata, ignoredSenderIds, conversation.latest.senderId),
             text: messages.map((message) =>
               `${message.timestamp ?? ''} ${message.senderId}: ${message.text}`.trim()).join('\n'),
-            messages
+            messages,
+            ignoredMessages: ignored.size ? await prepare(selected.filter(source => ignored.has(source))) : undefined
           };
-          if (await this.handleMessage(conversation, snapshot, selfRevision, ignoredSenderIds)) {
+          if (await this.handleMessage(conversation, snapshot, selfRevision, ignoredSenderIds, revision)) {
             // Preserve arrivals during generation/delivery for the next turn.
             conversation.messages = conversation.messages.filter((entry) => entry.revision > revision);
           }
@@ -570,7 +594,7 @@ export class ChatServer {
         }
       } finally {
         conversation.processing = false;
-        if (!conversation.messages.some((entry) => !entry.message.isSelf)) {
+        if (!conversation.messages.some(entry => entry.revision > conversation.ignoredThrough && !entry.message.isSelf)) {
           conversation.hasPendingMessages = false;
           clearTimeout(conversation.retryTimer);
           conversation.retryTimer = undefined;
@@ -609,13 +633,13 @@ export class ChatServer {
 
   /** Returns true when a snapshot is consumed by successful delivery or replier silence. */
   private async handleMessage(conversation: ConversationState, message: IncomingMessage, selfRevision: number,
-    ignoredSenderIds: ReadonlySet<string> = new Set()): Promise<boolean> {
+    ignoredSenderIds: ReadonlySet<string> = new Set(), revision = conversation.revision): Promise<boolean> {
     const { chat, memoryKey } = conversation;
     if (this.closed) {
       return false;
     }
     console.log(`[chat:${chat.name}] processing ${message.messages?.length ?? 1} message(s) in ${message.channel ?? message.senderId}`);
-    chat.trace?.(`processing ${traceMessages(message.messages ?? [message])}`);
+    chat.trace?.(`processing ${traceMessages(snapshotSources(message))}`);
     // Loading, updating notes and recording delivery share a single compaction attempt per turn.
     const { compactMemory } = chat;
     let compact: MemoryCompactor | undefined = compactMemory && ((older, budget) => {
@@ -647,7 +671,7 @@ export class ChatServer {
       onGeneratedImages: cacheGeneratedImages
     };
     if (message.videoAccess) {
-      for (const source of message.messages ?? [message]) {
+      for (const source of snapshotSources(message)) {
         if (source.video) {
           try {
             await message.videoAccess.remember(source);
@@ -677,6 +701,8 @@ export class ChatServer {
         throw evaluation.error;
       }
       if (evaluation.outcome === FilterOutcome.Denied) {
+        // Arrivals while this snapshot was being evaluated belong to the next decision.
+        conversation.ignoredThrough = revision;
         chat.trace?.('filter denied reply, retaining context for the next turn');
         const reason = evaluation.decidedBy ? ` by filter "${evaluation.decidedBy}"` : '';
         console.log(`[chat:${chat.name}] reply denied${reason} in ${message.channel ?? message.senderId}, keeping ${message.messages?.length ?? 1} message(s) for context`);
@@ -692,6 +718,9 @@ export class ChatServer {
       throw new SupersededTurnError();
     }
     chat.trace?.(`replier started filterOutcome=${outcome}`);
+    if (chat.imageEditEnabled && !message.imageAccess) {
+      message = withImageEditAccess(message, this.images.forConversation(memoryKey, canRead));
+    }
     const result = await chat.replier.replyTo(message, outcome, this.shutdown.signal);
     chat.trace?.(`replier decision=${result.reply ? 'reply' : 'silent'}`);
     // Custom repliers may return image bytes without invoking the immediate artifact sink.
@@ -705,7 +734,7 @@ export class ChatServer {
       return false;
     }
     try {
-      const sources = [...(message.messages ?? [message])];
+      const sources = [...snapshotSources(message)];
       // Retrieved images retain their original provenance when generating new notes.
       try {
         for (const image of await message.imageAccess?.list() ?? []) {

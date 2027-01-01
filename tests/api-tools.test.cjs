@@ -83,6 +83,7 @@ test('both empty tool lists omit tools and hosted-only requests forward definiti
   const f = await fixture(t, () => ({ output: [textItem('Done')] }));
   assert.equal(await f.model.generate('Hi', 'Answer', undefined, { localTools: [], apiTools: [] }), 'Done');
   assert.equal(f.requests[0].tools, undefined);
+  assert.equal(f.requests[0].store, undefined);
   assert.equal(f.requests[0].max_tool_calls, undefined);
   assert.equal(await f.model.generate('Hi', 'Answer', undefined, { localTools: [], apiTools }), 'Done');
   assert.deepEqual(f.requests[1].tools, apiTools);
@@ -259,6 +260,22 @@ test('filters sharing the reply model receive neither local nor hosted tools', a
   assert.equal(await new ModelFilter(f.model).shouldReply(message), FilterOutcome.Allowed);
   assert.equal(f.requests[1].tools, undefined);
   assert.deepEqual(f.requests[1].reasoning, { effort: 'none' });
+});
+
+test('filter requests end with the accepted outcomes after default or custom criteria', async t => {
+  const f = await fixture(t, () => ({ output: [textItem('optional')] }));
+  const defaults = require('../schemas/config.schema.json').definitions.modelFilter.properties.options.properties.instructions.default;
+  assert.match(defaults, /Otherwise choose optional/);
+  const custom = 'Allow questions, otherwise abstain. Explain your decision in JSON.';
+  for (const criteria of [undefined, custom]) {
+    assert.equal(await new ModelFilter(f.model, criteria).shouldReply(message), FilterOutcome.Optional);
+    const { instructions } = f.requests.at(-1);
+    const [context, format] = instructions.split('Your final output');
+    assert.ok(context.includes(criteria ?? defaults));
+    assert.match(context, /optional to abstain/);
+    assert.match(format, /exactly one lowercase word/);
+    assert.deepEqual(format.split('\n').slice(1), Object.values(FilterOutcome));
+  }
 });
 
 test('citation links survive local truncation and excessively long citations stop delivery', async () => {

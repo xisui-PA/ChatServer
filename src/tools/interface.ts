@@ -1,9 +1,16 @@
 import type { CachedImage } from '../conversations/image-store';
+import type { ImageFile } from '../messagers/interface';
+import type { ImageCallLog } from '../models/image-generation';
 import { isRecord, isString } from '../type-guards';
 
 /** Native image attachments are kept separate from JSON tool output. */
 export class ToolImageResult {
   public constructor(public readonly images: readonly CachedImage[], public readonly data?: unknown) {}
+}
+
+/** An outgoing attachment for delivery, never serialized into function output. */
+export class GeneratedImageResult {
+  public constructor(public readonly image: ImageFile) {}
 }
 
 /** A function declaration sent to a model through the Responses API. */
@@ -34,6 +41,7 @@ export interface Tool {
 }
 
 export interface ToolExecutionContext {
+  imageCall?: ImageCallLog;
   /** Headroom for the complete result, including its text and native images. */
   resultTokenBudget?: number;
   /** Native image headroom remaining after the current model history and result text reserve. */

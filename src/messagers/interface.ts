@@ -111,8 +111,10 @@ export interface ConversationMessage {
 export interface IncomingMessage extends ConversationMessage {
   /** Startup budgets used by filters, repliers, and their media tools. */
   contextLimits?: ContextLimits;
-  /** Individual source messages, in order, for bundles and conversation snapshots. */
+  /** Individual source messages in the current bundle or turn, in order. */
   messages?: readonly ConversationMessage[];
+  /** Earlier snapshots declined by a filter. Only use these to interpret the current turn. */
+  ignoredMessages?: readonly ConversationMessage[];
   /** Pruned, persistent conversation notes and confirmed sent replies. */
   memory?: ConversationMemory;
   /** Server-scoped image cache; its methods and bytes are never serialized into JSON context. */
@@ -129,6 +131,12 @@ export interface IncomingMessage extends ConversationMessage {
   channel?: string;
   /** Adapter-specific metadata, e.g. the remote IP address. */
   metadata?: Readonly<Record<string, unknown>>;
+}
+
+/** All sources in chronological order for shared budgets, media access and memory provenance. */
+export function snapshotSources(message: IncomingMessage): readonly ConversationMessage[] {
+  const current = message.messages ?? [message];
+  return message.ignoredMessages?.length ? [...message.ignoredMessages, ...current] : current;
 }
 
 /**

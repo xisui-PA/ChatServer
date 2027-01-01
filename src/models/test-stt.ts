@@ -65,13 +65,11 @@ export async function runTestStt(argv: string[]): Promise<void> {
     throw new CliError('--audio-conversion-cmd must contain {input} and {output}.');
   }
   let audio = await readAudio(file);
-  const { provider, model, apiKey, timeoutMs } = await loadTestModel(cli);
+  const { provider, model, endpoint } = await loadTestModel(cli);
   if (conversion !== undefined) {
     audio = await convertAudio(audio, conversion);
   }
   console.error(`Testing STT ${model.name} (${model.id}) via ${provider.provider}...`);
-  const text = await withModelRetries(() => createTranscription({
-    baseUrl: provider.baseUrl, model: model.id, apiKey, timeoutMs, audio
-  }));
+  const text = await withModelRetries(() => createTranscription({ ...endpoint, audio }));
   console.log(hasFlag(cli, 'json') ? JSON.stringify({ text }) : text || '(no speech recognized)');
 }

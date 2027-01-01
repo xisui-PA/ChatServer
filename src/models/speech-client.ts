@@ -1,5 +1,6 @@
 import { MAX_MEDIA_BYTES, MAX_TTS_INPUT_CHARS } from '../limit';
 import { AudioFile } from '../messagers/interface';
+import type { ModelEndpoint } from './model-http';
 import { ResponsesApiError, resolveModelTimeoutMs } from './responses-client';
 
 /** Provider speech synthesis; options are JSON fields such as voice, speed, or instructions. */
@@ -7,13 +8,9 @@ export interface SpeechModel {
   synthesize(text: string, options?: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<AudioFile>;
 }
 
-interface SpeechRequest {
-  baseUrl: string;
-  model: string;
-  apiKey: string;
+interface SpeechRequest extends ModelEndpoint {
   text: string;
   options?: Readonly<Record<string, unknown>>;
-  timeoutMs?: number;
   signal?: AbortSignal;
 }
 
@@ -31,6 +28,7 @@ export async function createSpeech(request: SpeechRequest): Promise<AudioFile> {
   const timer = setTimeout(cancel, timeoutMs);
   try {
     const response = await fetch(url, {
+      dispatcher: request.dispatcher,
       method: 'POST',
       headers: { Authorization: `Bearer ${request.apiKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...request.options, model: request.model, input: request.text,

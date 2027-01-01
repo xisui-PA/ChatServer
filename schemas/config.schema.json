@@ -70,7 +70,7 @@
     },
     "localToolName": {
       "type": "string",
-      "enum": ["web_search", "read_url", "calculate", "current_time", "read_image", "read_video"]
+      "enum": ["web_search", "read_url", "calculate", "current_time", "read_image", "read_video", "image_generation"]
     },
     "apiToolType": {
       "type": "string",
@@ -100,6 +100,24 @@
       "required": [
         "messager"
       ],
+      "if": {
+        "properties": {
+          "messager": {
+            "required": ["localTools"],
+            "properties": {
+              "localTools": {
+                "contains": {
+                  "anyOf": [
+                    { "const": "image_generation" },
+                    { "type": "object", "required": ["type"], "properties": { "type": { "const": "image_generation" } } }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": { "required": ["imageGen"] },
       "properties": {
         "messager": {
           "$ref": "#/definitions/messager"
@@ -110,6 +128,9 @@
         "tts": {
           "$ref": "#/definitions/tts"
         },
+        "imageGen": {
+          "$ref": "#/definitions/imageGen"
+        },
         "filters": {
           "type": "array",
           "description": "Filters evaluated in order. Omit or use [] to delegate to the reply model without running filters.",
@@ -117,6 +138,37 @@
           "items": {
             "$ref": "#/definitions/filter"
           }
+        }
+      }
+    },
+    "imageGen": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "model"],
+      "description": "Dedicated OpenAI-compatible Images API model for this chat. Enables the local image_generation function in place of the hosted tool. Include image_generation when setting messager.localTools explicitly.",
+      "properties": {
+        "type": { "const": "model" },
+        "model": { "$ref": "#/definitions/modelReference" },
+        "maxEditRefs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "Maximum reference images per local edit, including the image being edited. Zero disables editing. Omit for no application limit."
+        },
+        "preferredFormat": {
+          "type": "string",
+          "enum": ["png", "jpeg"],
+          "description": "Preferred output for generation and edits. JPEG requests use compression 90. Omit to use the provider default. Both PNG and JPEG results are accepted."
+        },
+        "randomSeed": {
+          "type": "boolean",
+          "default": false,
+          "description": "Send an independent random seed for each generation and edit. Leave disabled to omit seed on providers that do not support it."
+        },
+        "imageConversionCmd": {
+          "type": "string",
+          "pattern": "^(?=[\\s\\S]*\\{input\\})(?=[\\s\\S]*\\{output\\})[\\s\\S]+$",
+          "description": "Trusted shell command run for every generated and edited image before storage or delivery. Reads {input} and writes a JPEG or PNG to {output} in a temporary directory. Maximum input 25 MiB, output 5 MiB."
         }
       }
     },
@@ -235,10 +287,6 @@
               }
             ]
           }
-        },
-        "imageGeneration": {
-          "type": "boolean",
-          "description": "Enable provider-hosted image generation. Omit to enable when apiTools includes image_generation. True adds the hosted tool if missing; false removes it. Requires support from the replier's provider/model."
         },
         "imageWidthLimit": {
           "type": "integer",
@@ -403,8 +451,8 @@
           "properties": {
             "instructions": {
               "type": "string",
-              "description": "Decision criteria for the filter model. Thinking is disabled for filter calls.",
-              "default": "Allow messages that would benefit from an assistant response. Otherwise abstain."
+              "description": "Decision criteria only. ChatServer specifies the output format (allowed, denied, or optional) and disables thinking for filter calls.",
+              "default": "Choose allowed if an assistant response would be useful. Otherwise choose optional."
             }
           }
         }

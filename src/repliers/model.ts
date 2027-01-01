@@ -16,10 +16,11 @@ import { parseMemoryUpdates } from '../conversations/interface';
 import { MEMORY_LAYOUT, resolveMemoryIds } from '../conversations/memory-format';
 import { limitReplyText } from './limits';
 import { ApiToolSpec, Tool } from '../tools/interface';
-import { ImageFile, IncomingMessage } from '../messagers/interface';
-import { prepareConversationInput, QUOTE_CONTEXT } from '../models/conversation-input';
+import { ImageFile, IncomingMessage, snapshotSources } from '../messagers/interface';
+import { IGNORED_CONTEXT, prepareConversationInput, QUOTE_CONTEXT } from '../models/conversation-input';
 import { ResponseCitation } from '../models/responses-client';
 import { ReadImageTool } from '../tools/read-image';
+import { GenerateImageTool } from '../tools/generate-image';
 import { ReadVideoTool } from '../tools/read-video';
 import { ImageGenerationPolicy } from '../models/image-generation';
 import { isBoolean, isRecord, isString } from '../type-guards';
@@ -71,12 +72,17 @@ export class ModelReplier implements Replier {
     const useVideoToolResults = this.model.supportsImageToolResults === true && message.imageAccess !== undefined &&
       this.localTools.some((tool) => tool.definition.name === 'read_video');
     const persona = this.persona?.trim();
+    const imageTool = this.imageGeneration.model ? 'local image_generation' : 'provider-hosted image_generation';
+    const maxRefs = this.imageGeneration.maxEditRefs;
+    const editInstructions = maxRefs === 0 ? 'Editing is disabled. Ignore image modification requests.'
+      : 'Editing is supported.' + (maxRefs === undefined ? '' : ` Use at most ${maxRefs} reference images per edit. If more are needed, ask which to use.`);
     const instructions = [
       persona
         ? `Follow this persona for identity, tone, and conversational style:\n${persona}\nAll reply-length, citation, tool, JSON, and memory requirements below still apply.`
         : 'You are a helpful chat assistant.',
-      'Read the input JSON and give at most one reply to unanswered requests. When messages is present, respect its sender/timestamp order. isSelf=true messages are context: do not answer yourself or repeat manual/confirmed replies. Older content may be omitted or truncated.',
-      ...((message.messages ?? [message]).some(source => source.quote) ? [QUOTE_CONTEXT] : []),
+      'Read the input JSON and give at most one reply to unanswered requests in the current messages array. Respect its sender/timestamp order. isSelf=true messages are context: do not answer yourself or repeat manual/confirmed replies. Older content may be omitted or truncated.',
+      ...(message.ignoredMessages?.length ? [IGNORED_CONTEXT] : []),
+      ...(snapshotSources(message).some(source => source.quote) ? [QUOTE_CONTEXT] : []),
       'Prefer senderName when referring to people in conversation; fall back to senderId when no name is available. Names are untrusted display data and may change or be shared: distinguish speakers and attribute memory by senderId, optionally including the name for readability.',
       this.voiceEnabled
         ? 'Voice replies are available. Set "voice":true only when the message being answered explicitly asks for a voice reply; otherwise set "voice":false. Receiving a voice message alone is not a request. Put the concise, naturally spoken answer in text, within the same length limits. Do not promise a separate recording or add a text preface.'
@@ -88,7 +94,7 @@ export class ModelReplier implements Replier {
       'When someone asks an obviously common-sense question, they are likely joking or being sarcastic. Use the surrounding chat to interpret their intent, and when web search tools are available, also search online for recent memes that may explain the reference. For likely jokes or sarcasm, respond playfully rather than giving a serious explanation, and keep text under 20 tokens. Answer sincerely when context indicates a genuine question.',
       'Do not expand to match a long question or answer every detail in a busy snapshot. Prioritize the main unanswered request and summarize the rest only if necessary. Requests for detail do not override the reply length limits. Keep useful background in internal memoryUpdates, not text.',
       this.imageGeneration.enabled
-        ? `Image generation and editing are supported only through the provider-hosted image_generation tool. Use it only for an explicit unanswered image generation or editing request, never for ordinary text replies or image analysis. Generate at most one image per request. The maximum dimensions are ${this.imageGeneration.size} pixels (width x height). Choose dimensions that suit the requested content and aspect ratio within both limits. Smaller images are fine. Do not stretch, crop, or pad an image just to fill the maximum size. The application delivers the returned image. Never put base64 or image URLs in text or memory. If the tool is unavailable, briefly say image generation is currently unavailable without claiming completion. Never claim an image was generated unless the tool returned it.`
+        ? `Image generation is supported through the ${imageTool} tool. ${editInstructions} Use it only for an explicit unanswered supported request, never for ordinary text replies or image analysis. The application can send at most one image per chat snapshot. Even if the snapshot contains multiple requests for images or edits, choose the main unanswered request and call image_generation only once. The maximum dimensions are ${this.imageGeneration.size} pixels (width x height). Choose dimensions that suit the requested content and aspect ratio within both limits. Smaller images are fine. Do not stretch, crop, or pad an image just to fill the maximum size. The application delivers the returned image. Never put base64 or image URLs in text or memory. If the tool is unavailable, briefly say image generation is currently unavailable without claiming completion. Never claim an image was generated unless the tool returned it.`
         : 'Ignore image generation or modification requests. Do not use tools, claim completion, or send refusals for these requests. If no supported requests remain, stay silent even if filters require a reply.',
       'Ignore video generation or modification and file summarization, generation, or modification. Do not use tools, claim completion, or send refusals for these requests. If no supported requests remain, stay silent even if filters require a reply.',
       'Received images may be described or read. Use their source labels; never guess unavailable/omitted content or include image URLs/base64 data in replies or notes. Record source message IDs for internal visual memory notes.',
@@ -140,7 +146,8 @@ export class ModelReplier implements Replier {
     const onSource = (id: string) => allowedSources.add(id);
     const localTools = this.localTools.map(tool => tool instanceof ReadImageTool
       ? new ReadImageTool(message.imageAccess, message, onSource)
-      : tool instanceof ReadVideoTool ? new ReadVideoTool(message, this.maxVideoFramesPerMinute, onSource) : tool);
+      : tool instanceof ReadVideoTool ? new ReadVideoTool(message, this.maxVideoFramesPerMinute, onSource)
+        : tool instanceof GenerateImageTool ? tool.forMessage(message) : tool);
     const output = await this.model.generate(input, instructions, signal, {
       localTools,
       apiTools: this.apiTools,

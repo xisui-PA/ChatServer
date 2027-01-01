@@ -1,5 +1,6 @@
 import { MAX_MEDIA_BYTES, MAX_TRANSCRIPT_CHARS } from '../limit';
 import { AudioFile } from '../messagers/interface';
+import type { ModelEndpoint } from './model-http';
 import { ResponsesApiError, resolveModelTimeoutMs } from './responses-client';
 import { isRecord, isString } from '../type-guards';
 
@@ -20,12 +21,8 @@ export interface TranscriptionResult {
   segments?: readonly TranscriptionSegment[];
 }
 
-interface TranscriptionRequest {
-  baseUrl: string;
-  model: string;
-  apiKey: string;
+interface TranscriptionRequest extends ModelEndpoint {
   audio: AudioFile;
-  timeoutMs?: number;
   signal?: AbortSignal;
 }
 
@@ -52,6 +49,7 @@ export async function createTranscriptionResult(request: TranscriptionRequest, p
     form.set('response_format', 'json');
     form.set('file', new Blob([new Uint8Array(request.audio.data)], { type: request.audio.mimeType }), request.audio.filename);
     const response = await fetch(url, {
+      dispatcher: request.dispatcher,
       method: 'POST',
       headers: { Authorization: `Bearer ${request.apiKey}` },
       body: form,

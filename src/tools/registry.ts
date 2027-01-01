@@ -1,6 +1,7 @@
 import { ContextLimits, LOW_CONTEXT } from '../context-limits';
 import { CalculateTool } from './calculate';
 import { CurrentTimeTool } from './current-time';
+import { GenerateImageTool } from './generate-image';
 import { LocalToolSpec, Tool } from './interface';
 import { ReadUrlTool } from './read-url';
 import { DuckDuckGoSearchProvider, WebSearchTool } from './web-search';
@@ -10,12 +11,18 @@ import { isRecord, isString } from '../type-guards';
 
 export const DEFAULT_TOOL_NAMES: readonly string[] = ['web_search', 'read_url', 'calculate', 'current_time', 'read_image', 'read_video'];
 
-const factories = new Map<string, (limits: ContextLimits) => Tool>([
+const factories = new Map<string, (limits: ContextLimits, imageTool?: GenerateImageTool) => Tool>([
   ['web_search', (limits) => new WebSearchTool(new DuckDuckGoSearchProvider(limits))],
   ['read_url', (limits) => new ReadUrlTool(limits)],
   ['calculate', () => new CalculateTool()],
   ['current_time', () => new CurrentTimeTool()],
   ['read_image', () => new ReadImageTool()],
+  ['image_generation', (_, imageTool) => {
+    if (!imageTool) {
+      throw new Error('The local image_generation tool requires a chat-level imageGen configuration.');
+    }
+    return imageTool;
+  }],
   ['read_video', () => new ReadVideoTool()]
 ]);
 
@@ -54,13 +61,14 @@ export function parseLocalTools(value: unknown): string[] {
 }
 
 /** Creates a per-replier tool set; an empty list disables tool calling. */
-export function createTools(specs: readonly LocalToolSpec[] = DEFAULT_TOOL_NAMES, limits = LOW_CONTEXT): Tool[] {
-  return parseLocalTools(specs).map((name) => {
+export function createTools(specs?: readonly LocalToolSpec[], limits = LOW_CONTEXT, imageTool?: GenerateImageTool): Tool[] {
+  const defaults = imageTool ? [...DEFAULT_TOOL_NAMES, 'image_generation'] : DEFAULT_TOOL_NAMES;
+  return parseLocalTools(specs ?? defaults).map((name) => {
     const factory = factories.get(name);
     if (factory === undefined) {
       throw new Error(`Unknown tool "${name}". Available: ${listTools().join(', ')}.`);
     }
-    const tool = factory(limits);
+    const tool = factory(limits, imageTool);
     if (tool.definition.name !== name) {
       throw new Error(`Tool "${name}" has a mismatching function name.`);
     }

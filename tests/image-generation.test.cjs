@@ -4,10 +4,12 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const timers = require('node:timers/promises');
+const { deflateSync } = require('node:zlib');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { loadConfig } = require('../src/config');
 const { ImageGenerationPolicy, generatedImages } = require('../src/models/image-generation');
+const { createImage } = require('../src/models/images-client');
 const { ModelRegistry } = require('../src/models/runtime');
 const modelStore = require('../src/models/model-store');
 const credentials = require('../src/models/credentials');
@@ -22,7 +24,8 @@ const { createConversationInput } = require('../src/models/conversation-input');
 const { ReadImageTool } = require('../src/tools/read-image');
 const { ToolRunner } = require('../src/tools/runner');
 
-const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXioAAAAASUVORK5CYII=', 'base64');
+const { pngChunk, pngFixture } = require('./png-fixture.cjs');
+const png = pngFixture();
 const image = { data: png, filename: 'generated.png', mimeType: 'image/png' };
 const jpeg = Buffer.from('/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD8qqKKKAP/2Q==', 'base64');
 const jpegImage = { data: jpeg, filename: 'generated.jpg', mimeType: 'image/jpeg' };
@@ -74,13 +77,13 @@ test('image config defaults and overrides validate before startup', async (t) =>
     return (await loadConfig(dir)).values.chats[0].messager;
   };
   const defaults = await load({});
-  assert.equal(defaults.imageGeneration, undefined);
+  assert.equal(defaults.apiTools, undefined);
   assert.equal(defaults.imageWidthLimit, 2560);
   assert.equal(defaults.imageHeightLimit, 1440);
   assert.equal(defaults.dailyImageGenLimit, undefined);
   assert.equal(defaults.weeklyImageGenLimit, 70);
-  const config = await load({ imageGeneration: true, imageWidthLimit: 1536, imageHeightLimit: 512, dailyImageGenLimit: 2 });
-  assert.equal(config.imageGeneration, true);
+  const config = await load({ apiTools: ['image_generation'], imageWidthLimit: 1536, imageHeightLimit: 512, dailyImageGenLimit: 2 });
+  assert.deepEqual(config.apiTools, [{ type: 'image_generation' }]);
   assert.equal(config.imageWidthLimit, 1536);
   assert.equal(config.imageHeightLimit, 512);
   assert.equal(config.dailyImageGenLimit, 2);
@@ -102,8 +105,8 @@ test('image config defaults and overrides validate before startup', async (t) =>
   const boundaries = await load({ imageWidthLimit: 1, imageHeightLimit: 16384 });
   assert.equal(boundaries.imageWidthLimit, 1);
   assert.equal(boundaries.imageHeightLimit, 16384);
-  for (const imageGeneration of [null, 'true', 0, {}]) {
-    await assert.rejects(load({ imageGeneration }), /imageGeneration/);
+  for (const imageGeneration of [true, false, null, 'true', 0, {}]) {
+    await assert.rejects(load({ imageGeneration, apiTools: ['image_generation'] }), /messager.imageGeneration has been removed/);
   }
   for (const field of ['imageWidthLimit', 'imageHeightLimit']) {
     for (const value of [null, '1024', '1024x1024', true, {}, [], 0, -1, 1.5, 16385]) {
@@ -124,7 +127,7 @@ test('server requests automatic sizing, prompts with mode limits and validates r
   registerMessager('image-size-fixture', () => ({ name: 'fixture', start() {}, reply() {} }));
   for (const [mode, width, height] of [...imageSizes, [undefined, 2560, 1440]]) {
     const server = new ChatServer({ tokenUsageMode: mode, chats: [{
-      messager: { name: 'image-size-fixture', replier: 'fixture/chat', localTools: [], imageGeneration: true },
+      messager: { name: 'image-size-fixture', replier: 'fixture/chat', localTools: [], apiTools: ['image_generation'] },
       filters: []
     }] }, dir);
     const [chat] = server.buildChats(f.models);
@@ -133,19 +136,16 @@ test('server requests automatic sizing, prompts with mode limits and validates r
     const size = `${width}x${height}`;
     assert.deepEqual(request.tools[0], { type: 'image_generation', size: 'auto', output_format: 'jpeg', output_compression: 90 });
     assert.ok(request.instructions.includes(`maximum dimensions are ${size} pixels`));
+    assert.match(request.instructions, /send at most one image per chat snapshot/);
     assert.match(request.instructions, /Smaller images are fine/);
-    const data = Buffer.from(png);
-    data.writeUInt32BE(width, 16);
-    data.writeUInt32BE(height, 20);
-    const decode = () => generatedImages([imageCall({ result: data.toString('base64') })], size);
-    assert.equal(decode().length, 1);
-    data.writeUInt32BE(height + 1, 20);
-    assert.throws(decode, /imageHeightLimit/);
+    const decode = h => generatedImages([imageCall({ result: pngFixture(width, h).toString('base64') })], size);
+    assert.equal(decode(height).length, 1);
+    assert.throws(() => decode(height + 1), /imageHeightLimit/);
     await server.close();
   }
 });
 
-test('explicit image support overrides apiTools detection and bounds hosted size without mutating config', () => {
+test('hosted generation requires tool selection and bounds size without mutating config', () => {
   const tools = [{ type: 'image_generation', size: '1536x1024', quality: 'high', output_format: 'jpeg', output_compression: 5 }, { type: 'web_search' }];
   const snapshot = JSON.stringify(tools);
   assert.equal(new ImageGenerationPolicy({}, []).enabled, false);
@@ -154,16 +154,16 @@ test('explicit image support overrides apiTools detection and bounds hosted size
   assert.deepEqual(auto.tools(tools), [{ type: 'web_search' }, {
     type: 'image_generation', size: '1536x1024', quality: 'high', output_format: 'jpeg', output_compression: 90
   }]);
-  assert.deepEqual(new ImageGenerationPolicy({ imageGeneration: false }, tools).tools(tools), [{ type: 'web_search' }]);
-  assert.deepEqual(new ImageGenerationPolicy({ imageGeneration: true }).tools([]), [
+  assert.deepEqual(new ImageGenerationPolicy().tools([]), []);
+  assert.deepEqual(new ImageGenerationPolicy({}, ['image_generation']).tools([]), [
     { type: 'image_generation', size: 'auto', output_format: 'jpeg', output_compression: 90 }
   ]);
   const larger = new ImageGenerationPolicy({ imageWidthLimit: 1536, imageHeightLimit: 1536 }, tools);
   assert.equal(larger.tools(tools)[1].size, '1536x1024');
-  const landscape = new ImageGenerationPolicy({ imageGeneration: true, imageWidthLimit: 1536 }, [], 'low');
+  const landscape = new ImageGenerationPolicy({ imageWidthLimit: 1536 }, ['image_generation'], 'low');
   assert.equal(landscape.size, '1536x1088');
   assert.equal(landscape.tools([])[0].size, 'auto');
-  const portrait = new ImageGenerationPolicy({ imageGeneration: true, imageHeightLimit: 2048 }, [], 'low');
+  const portrait = new ImageGenerationPolicy({ imageHeightLimit: 2048 }, ['image_generation'], 'low');
   assert.equal(portrait.size, '1920x2048');
   assert.equal(portrait.tools([])[0].size, 'auto');
   assert.equal(auto.tools([{ type: 'image_generation', size: '1920x1088' }])[0].size, '1920x1088');
@@ -183,8 +183,8 @@ test('explicit image support overrides apiTools detection and bounds hosted size
 test('daily reservations are atomic, persist across restarts and reset at local midnight', async (t) => {
   const file = path.join(await directory(t), 'quota.json');
   t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 9, 20, 23, 59).getTime() });
-  const settings = { imageGeneration: true, dailyImageGenLimit: 1 };
-  const open = () => new ImageGenerationPolicy(settings, [], 'high', file);
+  const settings = { dailyImageGenLimit: 1 };
+  const open = () => new ImageGenerationPolicy(settings, ['image_generation'], 'high', file);
   const policy = open();
   const reservations = await Promise.all([policy.reserve(), policy.reserve(), open().reserve()]);
   assert.equal(reservations.filter(Boolean).length, 1);
@@ -207,7 +207,7 @@ test('daily reservations are atomic, persist across restarts and reset at local 
 
 test('the default allows 70 images through Sunday and resets on Monday at local midnight', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 11, 31, 12).getTime() });
-  const policy = new ImageGenerationPolicy({ imageGeneration: true });
+  const policy = new ImageGenerationPolicy({}, ['image_generation']);
   for (let i = 0; i < 69; i++) {
     await (await policy.reserve()).finish(1);
   }
@@ -229,7 +229,7 @@ test('the default allows 70 images through Sunday and resets on Monday at local 
 test('switching quota periods retains current usage and refunds on the original date', async t => {
   const file = path.join(await directory(t), 'quota.json');
   t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 9, 24, 23, 59).getTime() });
-  const open = limits => new ImageGenerationPolicy({ imageGeneration: true, ...limits }, [], 'high', file);
+  const open = limits => new ImageGenerationPolicy(limits, ['image_generation'], 'high', file);
   const saturday = await open({ dailyImageGenLimit: 1 }).reserve();
   t.mock.timers.tick(60_000);
   assert.equal(await open({ weeklyImageGenLimit: 1 }).reserve(), undefined);
@@ -261,7 +261,7 @@ test('unreadable or unwritable usage disables only image generation and preserve
     return rename(from, to);
   });
   for (const location of [file, failedWrite]) {
-    const policy = new ImageGenerationPolicy({ imageGeneration: true }, [], 'high', location);
+    const policy = new ImageGenerationPolicy({}, ['image_generation'], 'high', location);
     const output = await f.model.generate('Draw a cat', '', undefined, { imageGeneration: policy });
     assert.equal(output, reply('Text still works.'));
     assert.equal(f.requests.at(-1).tools, undefined);
@@ -274,7 +274,7 @@ test('unreadable or unwritable usage disables only image generation and preserve
 
 test('failed refunds are retried exactly once before another policy reserves the same quota', async t => {
   const file = path.join(await directory(t), 'quota.json');
-  const open = () => new ImageGenerationPolicy({ imageGeneration: true, weeklyImageGenLimit: 2 }, [], 'high', file);
+  const open = () => new ImageGenerationPolicy({ weeklyImageGenLimit: 2 }, ['image_generation'], 'high', file);
   const first = await open().reserve();
   const second = await open().reserve();
   await second.finish(1);
@@ -304,7 +304,7 @@ async function runQuotaProcess(file, script) {
 test('another process recovers a staged refund after the usage file could not be replaced', async t => {
   const dir = await directory(t);
   const file = path.join(dir, 'quota.json');
-  const policy = new ImageGenerationPolicy({ imageGeneration: true, weeklyImageGenLimit: 1 }, [], 'high', file);
+  const policy = new ImageGenerationPolicy({ weeklyImageGenLimit: 1 }, ['image_generation'], 'high', file);
   const slot = await policy.reserve();
   t.mock.method(console, 'warn', () => {});
   const rename = fs.rename;
@@ -348,14 +348,90 @@ test('separate processes cannot both claim the last slot and an exited lock owne
 
 test('returned image dimensions and bytes are validated rather than trusting metadata', () => {
   assert.deepEqual(generatedImages([imageCall()]), [image]);
-  for (const [offset, dimension] of [[16, 'imageWidthLimit'], [20, 'imageHeightLimit']]) {
-    const oversized = Buffer.from(png);
-    oversized.writeUInt32BE(offset === 16 ? 2561 : 1441, offset);
+  for (const [oversized, dimension] of [[pngFixture(2561, 1), 'imageWidthLimit'], [pngFixture(1, 1441), 'imageHeightLimit']]) {
     assert.throws(() => generatedImages([imageCall({ result: oversized.toString('base64'), size: '1x1' })]), new RegExp(dimension));
   }
   for (const overrides of [{ status: 'failed' }, { result: null }, { result: 'invalid!' },
     { result: png.subarray(0, 8).toString('base64') }, { result: Buffer.alloc(MAX_IMAGE_BYTES + 1).toString('base64') }]) {
     assert.throws(() => generatedImages([imageCall(overrides)]));
+  }
+});
+
+test('PNG validation requires complete checksummed chunks, image data and a final end marker', () => {
+  const decode = data => generatedImages([imageCall({ result: data.toString('base64') })]);
+  const header = png.subarray(0, 33);
+  const compressed = png.subarray(41, -16);
+  const end = png.subarray(-12);
+  const damaged = Buffer.from(png);
+  damaged[41]++;
+  for (const invalid of [
+    png.subarray(0, 24), header, png.subarray(0, -13), png.subarray(0, -12), png.subarray(0, -1),
+    damaged, Buffer.concat([header, end]), Buffer.concat([header, pngChunk('IDAT'), end]),
+    Buffer.concat([header, png.subarray(8)]), Buffer.concat([png, end]),
+    Buffer.concat([header, pngChunk('IDAT', compressed), pngChunk('paDd'), pngChunk('IDAT', compressed), end])
+  ]) {
+    assert.throws(() => decode(invalid), /PNG/);
+  }
+  const split = Buffer.concat([header, pngChunk('IDAT', compressed.subarray(0, 2)),
+    pngChunk('IDAT', compressed.subarray(2)), end]);
+  assert.deepEqual(decode(split), [{ ...image, data: split }]);
+});
+
+test('indexed PNGs require one correctly sized palette before image data', () => {
+  const header = Buffer.from(png.subarray(16, 29));
+  header[9] = 3; // Indexed color, one bit per pixel.
+  const data = png.subarray(33, -12);
+  const palette = entries => pngChunk('PLTE', Buffer.alloc(entries * 3));
+  const decode = (...chunks) => {
+    const bytes = Buffer.concat([png.subarray(0, 8), pngChunk('IHDR', header), ...chunks, pngChunk('IEND')]);
+    return generatedImages([imageCall({ result: bytes.toString('base64') })]);
+  };
+  for (const invalid of [[data], [data, palette(1)], [palette(1), palette(1), data],
+    [palette(0), data], [pngChunk('PLTE', Buffer.alloc(4)), data], [palette(3), data]]) {
+    assert.throws(() => decode(...invalid), /PNG/);
+  }
+  assert.equal(decode(palette(1), data).length, 1);
+  assert.equal(decode(palette(2), data).length, 1);
+  header[8] = 8;
+  assert.equal(decode(palette(256), data).length, 1);
+  assert.throws(() => decode(palette(257), data), /PNG/);
+  header[9] = 0; // Grayscale forbids palettes.
+  assert.throws(() => decode(palette(1), data), /PNG/);
+});
+
+test('PNG validation bounds inflation and checks scanline lengths, filters and interlacing', () => {
+  const decode = (header, compressed) => {
+    const data = Buffer.concat([png.subarray(0, 8), pngChunk('IHDR', header), pngChunk('IDAT', compressed), png.subarray(-12)]);
+    return generatedImages([imageCall({ result: data.toString('base64') })], '16384x16384');
+  };
+  const header = Buffer.from(png.subarray(16, 29));
+  const valid = deflateSync(Buffer.alloc(2));
+  for (const invalid of [valid.subarray(0, -1), Buffer.concat([valid, valid]), deflateSync(Buffer.alloc(1)),
+    deflateSync(Buffer.alloc(1024 * 1024)), deflateSync(Buffer.from([5, 0]))]) {
+    assert.throws(() => decode(header, invalid), /PNG/);
+  }
+  // A 2x2 interlaced RGBA image has two single-pixel rows and one two-pixel row.
+  header.writeUInt32BE(2, 0);
+  header.writeUInt32BE(2, 4);
+  header[8] = 8;
+  header[9] = 6;
+  header[12] = 1;
+  const rows = Buffer.alloc(19);
+  rows[10] = 4;
+  assert.equal(decode(header, deflateSync(rows)).length, 1);
+  rows[10] = 5;
+  assert.throws(() => decode(header, deflateSync(rows)), /filter/);
+  header.writeUInt32BE(16384, 0);
+  header.writeUInt32BE(16384, 4);
+  assert.throws(() => decode(header, valid), /decompressed size limit/);
+});
+
+test('dedicated generation and edits accept JPEG bytes even with a PNG preference', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [{ b64_json: jpeg.toString('base64') }] }));
+  for (const references of [[], [image]]) {
+    const result = await createImage({ baseUrl: 'http://fixture', model: 'id', apiKey: 'key',
+      prompt: 'Paint a cat.', format: 'png', sizeLimit: '1024x1024', references });
+    assert.deepEqual(result, jpegImage);
   }
 });
 
@@ -391,19 +467,18 @@ test('JPEG dimensions come from the frame header and invalid or unsupported resu
 
 test('generated JPEG and PNG retain the 5 MiB decoded byte limit', () => {
   assert.equal(MAX_IMAGE_BYTES, 5 * 1024 * 1024);
-  for (const original of [jpeg, png]) {
-    const padded = Buffer.alloc(MAX_IMAGE_BYTES + 1);
-    original.copy(padded);
-    const decode = length => generatedImages([imageCall({ result: padded.subarray(0, length).toString('base64') })]);
-    assert.equal(decode(MAX_IMAGE_BYTES)[0].data.length, MAX_IMAGE_BYTES);
-    assert.throws(() => decode(MAX_IMAGE_BYTES + 1), /oversized|MiB/);
+  for (const padded of [Buffer.concat([jpeg, Buffer.alloc(MAX_IMAGE_BYTES - jpeg.length)]),
+    pngFixture(1, 1, MAX_IMAGE_BYTES - png.length)]) {
+    const decode = data => generatedImages([imageCall({ result: data.toString('base64') })]);
+    assert.equal(decode(padded)[0].data.length, MAX_IMAGE_BYTES);
+    assert.throws(() => decode(Buffer.concat([padded, Buffer.alloc(1)])), /oversized|MiB/);
   }
 });
 
 test('provider generation delivers image-only output and exhausts the daily cap while preserving text replies', async (t) => {
   const f = await fixture(t, (_request, round) => ({ output: round <= 2
     ? [imageCall({ result: (round === 1 ? jpeg : png).toString('base64') })] : [textItem(reply('Daily limit reached.'))] }));
-  const policy = new ImageGenerationPolicy({ imageGeneration: true, dailyImageGenLimit: 2 });
+  const policy = new ImageGenerationPolicy({ dailyImageGenLimit: 2 }, ['image_generation']);
   const replier = new ModelReplier(f.model, [], undefined, undefined, false, [], policy);
   for (let index = 0; index < 2; index++) {
     const result = await replier.replyTo({ ...message, channel: `chat-${index}` }, FilterOutcome.Optional);
@@ -423,7 +498,7 @@ test('provider generation delivers image-only output and exhausts the daily cap 
 test('disabling generation removes the hosted tool and keeps ordinary hosted tools available', async (t) => {
   const f = await fixture(t, () => ({ output: [textItem(reply('Hello.'))] }));
   const apiTools = ['image_generation', 'web_search'];
-  const policy = new ImageGenerationPolicy({ imageGeneration: false }, apiTools);
+  const policy = new ImageGenerationPolicy({ dailyImageGenLimit: 0 }, apiTools);
   await new ModelReplier(f.model, [], undefined, undefined, false, apiTools, policy).replyTo(message, FilterOutcome.Optional);
   assert.deepEqual(f.requests[0].tools, [{ type: 'web_search' }]);
   assert.equal(f.requests[0].max_tool_calls, 8);
@@ -435,7 +510,7 @@ test('text-only responses release quota and formatting repair preserves images w
   const f = await fixture(t, (_request, round) => ({ output: round === 1 ? [textItem(reply('Hello.'))]
     : round === 2 ? [imageCall(), textItem('A cat.')]
       : [textItem(reply('A cat.', { voice: true }))] }));
-  const policy = new ImageGenerationPolicy({ imageGeneration: true, dailyImageGenLimit: 1 });
+  const policy = new ImageGenerationPolicy({ dailyImageGenLimit: 1 }, ['image_generation']);
   const replier = new ModelReplier(f.model, [], undefined, undefined, true, [], policy);
   await replier.replyTo(message, FilterOutcome.Optional);
   const result = await replier.replyTo(message, FilterOutcome.Optional);
@@ -463,7 +538,7 @@ test('images survive local tool rounds without another image call or base64 toke
 test('provider over-generation and incomplete images fail before delivery callbacks', async (t) => {
   for (const output of [[imageCall(), imageCall({ id: 'image-2' })], [imageCall({ status: 'failed' })]]) {
     const f = await fixture(t, () => ({ output }));
-    const policy = new ImageGenerationPolicy({ imageGeneration: true, dailyImageGenLimit: 1 });
+    const policy = new ImageGenerationPolicy({ dailyImageGenLimit: 1 }, ['image_generation']);
     await assert.rejects(f.model.generate('Draw a cat', '', undefined, {
       imageGeneration: policy, onImages: () => assert.fail('Invalid images delivered')
     }), /budget|incomplete/);
@@ -476,7 +551,7 @@ test('ambiguous provider failures consume quota across retries; explicit request
   t.mock.method(console, 'warn', () => {});
   t.mock.method(timers, 'setTimeout', async () => {});
   const dir = await directory(t);
-  const open = name => new ImageGenerationPolicy({ imageGeneration: true, weeklyImageGenLimit: 1 }, [], 'high', path.join(dir, name));
+  const open = name => new ImageGenerationPolicy({ weeklyImageGenLimit: 1 }, ['image_generation'], 'high', path.join(dir, name));
   const policy = open('ambiguous.json');
   const f = await fixture(t, (_request, round) => round === 1 ? new Response('temporary failure', { status: 503 })
     : { output: [textItem(reply('Daily limit reached.'))] });
@@ -492,7 +567,7 @@ test('ambiguous provider failures consume quota across retries; explicit request
 
 test('cancellation during a durable reservation refunds the slot before contacting the provider', async t => {
   const file = path.join(await directory(t), 'quota.json');
-  const open = () => new ImageGenerationPolicy({ imageGeneration: true, weeklyImageGenLimit: 1 }, [], 'high', file);
+  const open = () => new ImageGenerationPolicy({ weeklyImageGenLimit: 1 }, ['image_generation'], 'high', file);
   const f = await fixture(t, () => assert.fail('unexpected provider request'));
   const controller = new AbortController();
   const policy = open();
@@ -651,7 +726,7 @@ test('failed image uploads remain cached after restart for inspection without re
     }
   } }));
   const options = { chats: [{ messager: { name: 'image-cache-failure', replier: 'fixture/chat',
-    localTools: ['read_image'], imageGeneration: true, dailyImageGenLimit: 1 }, filters: [] }] };
+    localTools: ['read_image'], apiTools: ['image_generation'], dailyImageGenLimit: 1 }, filters: [] }] };
   const server = new ChatServer(options, dir);
   const [chat] = server.buildChats(f.models);
   assert.equal(await server.handleMessage({ chat, memoryKey: 'conversation', selfRevision: 0 }, message, 0), false);
@@ -709,7 +784,7 @@ test('completed images are cached before a formatting repair and survive an irre
     assert.fail('An irreparable reply must not be sent.');
   } }));
   const server = new ChatServer({ chats: [{ messager: { name: 'image-format-failure', replier: 'fixture/chat',
-    localTools: [], imageGeneration: true }, filters: [] }] }, dir);
+    localTools: [], apiTools: ['image_generation'] }, filters: [] }] }, dir);
   await server.memory.start();
   t.after(() => server.close());
   const [chat] = server.buildChats(f.models);
@@ -736,7 +811,7 @@ test('a later model-round failure reuses the completed image and caches it only 
   const server = new ChatServer({ chats: [] }, dir);
   await server.memory.start();
   t.after(() => server.close());
-  const policy = new ImageGenerationPolicy({ imageGeneration: true, dailyImageGenLimit: 2 });
+  const policy = new ImageGenerationPolicy({ dailyImageGenLimit: 2 }, ['image_generation']);
   const local = { definition: { type: 'function', name: 'fixture_tool', description: 'Fixture', parameters: {}, strict: true },
     execute: async () => {
       assert.equal((await server.images.forConversation('conversation').list()).length, 1);
@@ -778,7 +853,7 @@ test('server restart preserves the shared quota, isolates pipelines and ignores 
     if (outgoing.images?.length) { uploads++; }
   } }));
   const options = { chats: [{ messager: { name: 'memory-quota-fixture', replier: 'fixture/chat',
-    imageGeneration: true, dailyImageGenLimit: 1, localTools: [] }, filters: [] }] };
+    apiTools: ['image_generation'], dailyImageGenLimit: 1, localTools: [] }, filters: [] }] };
   const server = new ChatServer(options, dir);
   await server.memory.start();
   t.after(() => server.close());
@@ -808,7 +883,7 @@ test('reordering or inserting messagers preserves usage for each account and cha
   const dir = await directory(t);
   registerMessager('quota-routing', () => ({ name: 'fixture', start() {}, reply() {} }));
   const chat = (accountId, chatIds) => ({ messager: { name: 'quota-routing', replier: 'fixture/chat',
-    imageGeneration: true, weeklyImageGenLimit: 1, localTools: [], options: { accountId, chatIds } }, filters: [] });
+    apiTools: ['image_generation'], weeklyImageGenLimit: 1, localTools: [], options: { accountId, chatIds } }, filters: [] });
   function policies(chats) {
     const server = new ChatServer({ chats }, dir);
     t.after(() => server.close());
@@ -827,7 +902,7 @@ test('WeChat quota follows the selected daemon account and refunds stay with the
   registerMessager('quota-wechat', options => new WechatMessagerAdapter('fixture', options));
   const build = options => {
     const server = new ChatServer({ chats: [{ messager: { name: 'quota-wechat', replier: 'fixture/chat',
-      imageGeneration: true, weeklyImageGenLimit: 1, localTools: [], options }, filters: [] }] }, dir);
+      apiTools: ['image_generation'], weeklyImageGenLimit: 1, localTools: [], options }, filters: [] }] }, dir);
     t.after(() => server.close());
     return server.buildChats({ get: () => ({}) })[0];
   };

@@ -1,3 +1,5 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
 import { DEFAULT_MODEL_TIMEOUT_MS } from '../limit';
 import { getModelApiKey } from './credentials';
 import {
@@ -12,6 +14,7 @@ import {
 } from './cli-support';
 import { findModel, findProvider, getModelsPath, loadModels, ModelEntry, ModelsFile, ProviderConfig } from './model-store';
 import { resolveModelTimeoutMs } from './responses-client';
+import { createModelDispatcher, ModelEndpoint } from './model-http';
 
 /**
  * Default prompt used by `test` when --prompt is not supplied.
@@ -115,14 +118,35 @@ export async function existingApiKey(provider: ProviderConfig): Promise<string> 
 
 /** Resolves the same model alias, provider key, and timeout for every model-test command. */
 export async function loadTestModel(cli: CommandLine): Promise<{
-  provider: ProviderConfig; model: ModelEntry; apiKey: string; timeoutMs: number;
+  provider: ProviderConfig; model: ModelEntry; endpoint: ModelEndpoint & { timeoutMs: number };
 }> {
   const configDir = resolveConfigDir(optionalValue(cli, 'configDir'));
   const providerName = requireValue(cli, 'provider', '--provider');
   const name = requireValue(cli, 'name', '--name');
-  const { provider } = await requireProvider(configDir, providerName);
+  const { file, provider } = await requireProvider(configDir, providerName);
   const model = requireModel(provider, name);
   const timeoutMs = modelTimeoutOption(optionalValue(cli, 'timeout'), provider.timeoutMs ?? DEFAULT_MODEL_TIMEOUT_MS);
   const apiKey = await existingApiKey(provider);
-  return { provider, model, apiKey, timeoutMs };
+  const dispatcher = createModelDispatcher(file.providers, timeoutMs);
+  return { provider, model, endpoint: { baseUrl: provider.baseUrl, model: model.id, apiKey, timeoutMs, dispatcher } };
+}
+
+/** Check destinations before a billable request. Exclusive writes also guard creation races. */
+export async function checkOutput(output: string, force: boolean): Promise<void> {
+  if (!(await fs.stat(path.dirname(output))).isDirectory()) {
+    throw new CliError('The output directory must already exist.');
+  }
+  try {
+    const stat = await fs.lstat(output);
+    if (!stat.isFile()) {
+      throw new CliError('The output path must be a regular file.');
+    }
+    if (!force) {
+      throw new CliError(`Output file already exists: ${output}. Use --force to overwrite it.`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw error;
+    }
+  }
 }
