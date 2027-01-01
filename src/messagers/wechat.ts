@@ -692,6 +692,40 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     return [this.baseUrl, this.account ?? this.options.accountId?.trim()];
   }
 
+  public getTaskMetadata(): IncomingMessage['metadata'] {
+    this.requireAccount(this.account, this.selfUsername);
+    return { wechatAccount: this.account, wechatUsername: this.selfUsername };
+  }
+
+  /** The event stream may be disconnected or behind a login change. Never retarget a queued task. */
+  public async verifyTaskIdentity(message: IncomingMessage, signal?: AbortSignal): Promise<void> {
+    this.requireActiveAccount(message);
+    const account = await this.readAccount(signal);
+    signal?.throwIfAborted();
+    this.requireActiveAccount(message);
+    this.requireAccount(account.id, account.ownUsername);
+  }
+
+  /** A thread preview covers activity before startup and outside the live stream's filters. */
+  public async getLastMessageTime(message: IncomingMessage, signal?: AbortSignal): Promise<number | null> {
+    await this.verifyTaskIdentity(message, signal);
+    const threadId = message.channel ?? message.senderId;
+    const thread = await this.request(`${this.accountPath}/threads/${encodeURIComponent(threadId)}`, undefined, signal);
+    this.requireActiveAccount(message);
+    if (!isRecord(thread) || thread.id !== threadId || thread.accountId !== this.accountId) {
+      throw new Error('Unexpected WeChat task thread identity.');
+    }
+    if (thread.lastMessage === null) {
+      return null;
+    }
+    const latest = thread.lastMessage;
+    const time = isRecord(latest) && isString(latest.createdAt) ? Date.parse(latest.createdAt) : NaN;
+    if (!Number.isFinite(time)) {
+      throw new Error('WeChat last message time is unavailable.');
+    }
+    return time;
+  }
+
   public getStatus(): MessagerStatus {
     return {
       active: this.handler !== undefined,
@@ -785,12 +819,12 @@ export class WechatMessagerAdapter implements MessagerAdapter {
   }
 
   /** Reads the configured account or requires exactly one authenticated account. */
-  private async readAccount(): Promise<AccountSummary> {
+  private async readAccount(signal?: AbortSignal): Promise<AccountSummary> {
     const configured = this.options.accountId?.trim();
     if (configured !== undefined) {
       let entry: unknown;
       try {
-        entry = await this.request(`/v1/accounts/${encodeURIComponent(configured)}`);
+        entry = await this.request(`/v1/accounts/${encodeURIComponent(configured)}`, undefined, signal);
       } catch (error) {
         if (error instanceof WechatRequestError && error.status === 404) {
           throw new Error(`WeChat account "${configured}" is not visible to this token.`);
@@ -801,7 +835,7 @@ export class WechatMessagerAdapter implements MessagerAdapter {
       this.requireUsable(account, configured);
       return account;
     }
-    const body = await this.request('/v1/accounts');
+    const body = await this.request('/v1/accounts', undefined, signal);
     if (!isRecord(body) || !Array.isArray(body.items)) {
       throw new Error('Unexpected WeChat accounts response.');
     }
@@ -1631,6 +1665,9 @@ export class WechatMessagerAdapter implements MessagerAdapter {
   ): Promise<void> {
     await this.runSend(message, `${kind} job`, 'job', destination, async (operationSignal) => {
       const sourceId = await this.upload(accountPath, media, operationSignal);
+      if (message.taskPrompt !== undefined) {
+        await this.verifyTaskIdentity(message, operationSignal);
+      }
       this.requireActiveAccount(message);
       operationSignal.throwIfAborted();
       const result = await this.request(`${accountPath}/sends`, {
@@ -1764,6 +1801,11 @@ export class WechatMessagerAdapter implements MessagerAdapter {
     let pending: PendingSend | undefined;
     let terminal = false;
     try {
+      // Each text, caption or upload is a separate operation and may follow a long generation.
+      if (message.taskPrompt !== undefined) {
+        await this.verifyTaskIdentity(message, controller.signal);
+        this.requireActiveAccount(message);
+      }
       controller.signal.throwIfAborted();
       handle = await submit(controller.signal);
       // A submission response may already be terminal; fence it like any stream update.

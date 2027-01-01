@@ -109,6 +109,8 @@ export interface ConversationMessage {
 
 /** A message or conversation snapshot normalized for the processing pipeline. */
 export interface IncomingMessage extends ConversationMessage {
+  /** Operator instruction for a scheduled turn. Snapshot sources remain chat context only. */
+  taskPrompt?: string;
   /** Startup budgets used by filters, repliers, and their media tools. */
   contextLimits?: ContextLimits;
   /** Individual source messages in the current bundle or turn, in order. */
@@ -210,6 +212,12 @@ export interface MessagerAdapter {
   getStatus?(): MessagerStatus;
   /** Stable service and account identifiers, including accounts selected at startup. */
   getAccountScope?(): readonly [string, string | undefined];
+  /** Capture the active delivery identity when a scheduled task becomes due. */
+  getTaskMetadata?(): IncomingMessage['metadata'];
+  /** Confirm the captured login before reading a scheduled task's conversation. */
+  verifyTaskIdentity?(message: IncomingMessage, signal?: AbortSignal): Promise<void>;
+  /** Latest incoming or outgoing message time in milliseconds, or null for an empty chat. */
+  getLastMessageTime?(message: IncomingMessage, signal?: AbortSignal): Promise<number | null>;
   /** Restores a lazy video loader, fenced to its original signed-in identity. */
   restoreVideo?(source: VideoSource): IncomingVideo | undefined;
   /** Releases transport resources. Called when the server closes. */

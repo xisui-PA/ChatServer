@@ -11,7 +11,7 @@ import {
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ChatServerOptions } from './config';
+import { ChatServerOptions, MessagerTask, taskSchedule } from './config';
 import { evaluateFilters, FilterAdapter, FilterOutcome } from './filters/interface';
 import { redactIgnoredMetadata, redactIgnoredQuote } from './filters/ignore-sender';
 import { createFilter } from './filters/registry';
@@ -58,6 +58,7 @@ export * from './conversations/interface';
  */
 interface ResolvedChat {
   name: string;
+  tasks?: readonly MessagerTask[];
   trace?: Trace;
   mainAccount?: string;
   messager: MessagerAdapter;
@@ -77,6 +78,8 @@ interface ResolvedChat {
 /** Bounded context awaiting delivery or a replier decision to stay silent, plus scheduling state. */
 interface ConversationState {
   chat: ResolvedChat;
+  /** Scheduled turns read this conversation's buffer without consuming it. */
+  task?: { spec: MessagerTask; sourceKey: string };
   memoryKey: string;
   latest: IncomingMessage;
   messages: { revision: number; message: ConversationMessage }[];
@@ -124,12 +127,25 @@ function wechatIdentity(message: IncomingMessage): WechatIdentity | undefined {
   return account === null && username === null ? undefined : { account, username };
 }
 
+function conversationKey(chat: ResolvedChat, thread: string, identity?: WechatIdentity): string {
+  return JSON.stringify(identity === undefined
+    ? [chat.name, null, thread]
+    : [chat.name, identity.account, identity.username, thread]);
+}
+
+function logTask(chat: ResolvedChat, task: MessagerTask, event: 'run' | 'skipped', reason?: string): void {
+  const detail = reason ? ` (${reason})` : '';
+  console.log(`[chat:${chat.name}] task ${event} ${JSON.stringify(task.name)} in ${task.chatId}${detail}`);
+  chat.trace?.(`task ${event} name=${traceId(task.name)} thread=${traceId(task.chatId)}${detail}`);
+}
+
 /** Owns chat pipelines, message handling, and adapter startup/shutdown. */
 export class ChatServer {
   private log?: ReturnType<typeof createVerboseLog>;
   private processing?: Promise<void>;
   private ingestion: Promise<void> = Promise.resolve();
   private readonly conversations = new Map<string, ConversationState>();
+  private readonly lastActivity = new Map<string, number>();
   private readonly pending = new Map<string, ConversationState>();
   private readonly limits: ContextLimits;
   private readonly memory: ConversationMemoryStore;
@@ -138,6 +154,7 @@ export class ChatServer {
   private replySlotReady = false;
   private readonly shutdown = new AbortController();
   private readonly started: ResolvedChat[] = [];
+  private readonly schedules: ReturnType<typeof taskSchedule>[] = [];
   private startTask?: Promise<void>;
   private closeTask?: Promise<void>;
   private closed = false;
@@ -181,6 +198,7 @@ export class ChatServer {
   public close(): Promise<void> {
     this.closed = true;
     this.shutdown.abort();
+    this.stopSchedules();
     for (const conversation of this.conversations.values()) {
       clearTimeout(conversation.retryTimer);
     }
@@ -229,6 +247,7 @@ export class ChatServer {
       };
       return {
         name, trace,
+        tasks: definition.messager.tasks,
         mainAccount: definition.messager.mainAccount,
         replier: new ModelReplier(
           model, localTools, definition.messager.persona,
@@ -304,16 +323,90 @@ export class ChatServer {
           });
         });
       }
+      if (!this.closed) {
+        for (const chat of chats) {
+          this.scheduleTasks(chat);
+        }
+      }
     } catch (error) {
       this.log?.write('startup failed, see console');
       this.closed = true;
       this.shutdown.abort();
+      this.stopSchedules();
       await this.ingestion;
       await this.processing;
       await this.stopChats().catch((cleanupError: unknown) => {
         console.error('[chat] failed to clean up after startup:', cleanupError);
       });
       throw error;
+    }
+  }
+
+  private scheduleTasks(chat: ResolvedChat): void {
+    chat.tasks?.forEach((task, index) => {
+      const job = taskSchedule(task.cron);
+      this.schedules.push(job);
+      const key = JSON.stringify([chat.name, index]);
+      let nextRun = job.nextRun();
+      job.schedule(async () => {
+        if (this.closed) {
+          return;
+        }
+        // Croner reports the callback start time. Keep the planned instant even if the timer fires late.
+        const startedAt = job.currentRun() ?? new Date();
+        const scheduledAt = nextRun && nextRun <= startedAt ? nextRun : startedAt;
+        nextRun = job.nextRun();
+        if (this.conversations.has(key)) {
+          logTask(chat, task, 'skipped', 'already queued or running');
+          return;
+        }
+        try {
+          const message: IncomingMessage = {
+            channel: task.chatId, senderId: task.chatId, text: task.prompt,
+            timestamp: scheduledAt.toISOString(),
+            metadata: chat.messager.getTaskMetadata?.()
+          };
+          // Reserve the task before awaiting the adapter so concurrent ticks cannot overlap.
+          const { conversation, sourceKey } = this.getConversation(chat, message, { key, spec: task });
+          const hours = task.silentChatOnly ?? 0;
+          if (hours > 0) {
+            const cutoff = scheduledAt.getTime() - hours * 3_600_000;
+            const recentlyActive = () => {
+              const observed = this.lastActivity.get(sourceKey);
+              return observed !== undefined && observed >= cutoff;
+            };
+            const latest = recentlyActive() ? null : await chat.messager.getLastMessageTime?.(message, this.shutdown.signal);
+            if (this.closed) {
+              return;
+            }
+            // The stream can deliver a newer message while the thread preview is in flight.
+            if (recentlyActive() || (typeof latest === 'number' && latest >= cutoff)) {
+              this.conversations.delete(key);
+              logTask(chat, task, 'skipped', `chat active within ${hours}h`);
+              return;
+            }
+            if (latest !== null && !Number.isFinite(latest)) {
+              this.conversations.delete(key);
+              logTask(chat, task, 'skipped', 'unable to verify silence');
+              return;
+            }
+          }
+          this.pending.set(key, conversation);
+          this.startProcessing();
+        } catch (error) {
+          this.conversations.delete(key);
+          if (!this.closed) {
+            logTask(chat, task, 'skipped', 'unable to verify chat');
+            console.error(`[chat:${chat.name}] failed to queue task "${task.name}":`, error);
+          }
+        }
+      });
+    });
+  }
+
+  private stopSchedules(): void {
+    for (const job of this.schedules.splice(0)) {
+      job.stop();
     }
   }
 
@@ -331,6 +424,7 @@ export class ChatServer {
     }
     this.pending.clear();
     this.conversations.clear();
+    this.lastActivity.clear();
     const stopping = this.started.splice(0);
     const results = await Promise.allSettled([this.memory.close(), this.images.close(), this.videos.close(), ...stopping.map(async (chat) => {
       await chat.messager.stop?.();
@@ -343,12 +437,28 @@ export class ChatServer {
     }
   }
 
+  /** Keep only timestamps for task targets, independent of sender filters and buffer eviction. */
+  private recordActivity(chat: ResolvedChat, message: IncomingMessage, thread: string, time: number): void {
+    if (!chat.tasks?.some(task => task.chatId === thread && (task.silentChatOnly ?? 0) > 0)) {
+      return;
+    }
+    const key = conversationKey(chat, thread, wechatIdentity(message));
+    this.lastActivity.set(key, Math.max(this.lastActivity.get(key) ?? time, time));
+  }
+
   /** Discard ignored traffic before it can evict useful messages from the buffer. */
   private async receiveMessage(chat: ResolvedChat, message: IncomingMessage): Promise<void> {
     if (this.closed) {
       return;
     }
     const sources = message.messages?.length ? message.messages : [message];
+    if (chat.tasks?.length) {
+      const now = Date.now();
+      for (const source of sources) {
+        const time = Date.parse(source.timestamp ?? message.timestamp ?? '');
+        this.recordActivity(chat, message, message.channel ?? message.senderId, Number.isFinite(time) ? Math.min(now, time) : now);
+      }
+    }
     chat.trace?.(`received thread=${traceId(message.channel ?? message.senderId)} ${traceMessages(sources)}`);
     let selected = sources.filter((source) => source.text.trim() !== '/status');
     try {
@@ -399,6 +509,28 @@ export class ChatServer {
     return selected;
   }
 
+  /** Scheduled and inbound turns must agree on both the login and the destination. */
+  private getConversation(chat: ResolvedChat, message: IncomingMessage, task?: { key: string; spec: MessagerTask }) {
+    const identity = wechatIdentity(message);
+    const thread = message.channel ?? message.senderId;
+    const sourceKey = conversationKey(chat, thread, identity);
+    const key = task?.key ?? sourceKey;
+    const existing = this.conversations.get(key);
+    if (existing) {
+      return { key, sourceKey, conversation: existing };
+    }
+    const memoryKey = JSON.stringify(identity === undefined
+      ? [chat.messager.name, chat.name, thread]
+      : [chat.messager.name, identity.account, identity.username, thread]);
+    const conversation: ConversationState = {
+      task: task && { spec: task.spec, sourceKey },
+      chat, memoryKey, latest: message, messages: [], revision: 0, ignoredThrough: 0,
+      processing: false, hasPendingMessages: false, selfRevision: 0, retryAttempts: 0
+    };
+    this.conversations.set(key, conversation);
+    return { key, sourceKey, conversation };
+  }
+
   /** Updates bounded context without adding duplicate conversation entries. */
   private enqueueMessage(chat: ResolvedChat, message: IncomingMessage): void {
     if (this.closed) {
@@ -413,24 +545,8 @@ export class ChatServer {
       chat.trace?.('ignored reserved command');
       return;
     }
-    const identity = wechatIdentity(message);
     const thread = message.channel ?? message.senderId;
-    // The signed-in username scopes scheduling, so a re-login never inherits old context.
-    const key = JSON.stringify(identity === undefined
-      ? [chat.name, null, thread]
-      : [chat.name, identity.account, identity.username, thread]);
-    let conversation = this.conversations.get(key);
-    if (conversation === undefined) {
-      // Stored memory and images use the same scope, so a re-login never loads them.
-      const memoryKey = JSON.stringify(identity === undefined
-        ? [chat.messager.name, chat.name, thread]
-        : [chat.messager.name, identity.account, identity.username, thread]);
-      conversation = {
-        chat, memoryKey, latest: message, messages: [], revision: 0, ignoredThrough: 0,
-        processing: false, hasPendingMessages: false, selfRevision: 0, retryAttempts: 0
-      };
-      this.conversations.set(key, conversation);
-    }
+    const { key, conversation } = this.getConversation(chat, message);
     conversation.latest = message;
     if (statusRequest !== undefined) {
       conversation.statusRequest = {
@@ -530,9 +646,23 @@ export class ChatServer {
         } else {
           conversation.hasPendingMessages = false;
           const selfRevision = conversation.selfRevision;
-          const ignored = new Set(conversation.messages.filter(entry => entry.revision <= conversation.ignoredThrough)
+          const { task, chat } = conversation;
+          if (task) {
+            try {
+              await chat.messager.verifyTaskIdentity?.(conversation.latest, this.shutdown.signal);
+            } catch (error) {
+              logTask(chat, task.spec, 'skipped', 'unable to verify login');
+              throw error;
+            }
+            if (conversation.retryAttempts === 0) {
+              logTask(chat, task.spec, 'run');
+            }
+          }
+          const context = task ? this.conversations.get(task.sourceKey) : conversation;
+          const buffer = context?.messages ?? [];
+          const ignored = new Set(buffer.filter(entry => entry.revision <= (context?.ignoredThrough ?? 0))
             .map(entry => entry.message));
-          let selected = conversation.messages.map(entry => entry.message);
+          let selected = buffer.map(entry => entry.message);
           const ignoredSenderIds = new Set<string>();
           // Exclusions apply before all decision filters, regardless of their order.
           try {
@@ -556,16 +686,18 @@ export class ChatServer {
             return sources.filter(source => source.audio === undefined);
           };
           const messages = await prepare(selected.filter(source => !ignored.has(source)));
-          const latestIncoming = [...messages].reverse().find((source) => !source.isSelf);
+          const latestIncoming = task ? conversation.latest : [...messages].reverse().find((source) => !source.isSelf);
           if (latestIncoming === undefined) {
             trace?.('no incoming messages after selection');
             continue;
           }
+          const taskPrompt = task?.spec.prompt;
           const snapshot: IncomingMessage = {
             ...conversation.latest,
             ...latestIncoming,
+            taskPrompt,
             metadata: redactIgnoredMetadata(conversation.latest.metadata, ignoredSenderIds, conversation.latest.senderId),
-            text: messages.map((message) =>
+            text: taskPrompt ?? messages.map((message) =>
               `${message.timestamp ?? ''} ${message.senderId}: ${message.text}`.trim()).join('\n'),
             messages,
             ignoredMessages: ignored.size ? await prepare(selected.filter(source => ignored.has(source))) : undefined
@@ -594,12 +726,14 @@ export class ChatServer {
         }
       } finally {
         conversation.processing = false;
-        if (!conversation.messages.some(entry => entry.revision > conversation.ignoredThrough && !entry.message.isSelf)) {
+        // Tasks borrow another conversation's buffer. Their own empty buffer cannot cancel a retry.
+        if (conversation.task === undefined &&
+          !conversation.messages.some(entry => entry.revision > conversation.ignoredThrough && !entry.message.isSelf)) {
           conversation.hasPendingMessages = false;
           clearTimeout(conversation.retryTimer);
           conversation.retryTimer = undefined;
         }
-        if (conversation.messages.length === 0 && conversation.statusRequest === undefined) {
+        if (conversation.messages.length === 0 && conversation.statusRequest === undefined && conversation.retryTimer === undefined) {
           this.conversations.delete(key);
         } else if (!this.closed && (conversation.hasPendingMessages || conversation.statusRequest !== undefined)) {
           // New arrivals and bounded pre-delivery retries return at the FIFO tail.
@@ -691,8 +825,8 @@ export class ChatServer {
       return false;
     }
 
-    let outcome = FilterOutcome.Optional;
-    if (chat.filters.length > 0) {
+    let outcome = conversation.task !== undefined ? FilterOutcome.Allowed : FilterOutcome.Optional;
+    if (outcome === FilterOutcome.Optional && chat.filters.length > 0) {
       const evaluation = await evaluateFilters(chat.filters, message, chat.trace);
       if ('error' in evaluation) {
         if (!(evaluation.error instanceof PendingMediaError)) {
@@ -839,6 +973,8 @@ export class ChatServer {
     try {
       chat.trace?.('delivery started');
       await chat.messager.reply(message, reply, this.shutdown.signal);
+      const destination = reply.direct ? message.senderId : reply.channel ?? message.channel ?? message.senderId;
+      this.recordActivity(chat, message, destination, Date.now());
       chat.trace?.('delivery confirmed');
       this.deliveries += 1;
       this.lastDeliveryAt = new Date().toISOString();

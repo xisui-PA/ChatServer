@@ -23,6 +23,27 @@ async function fixture(t) {
   return { dir, file };
 }
 
+test('model memory distinguishes both occurrences of the repeated local hour without changing stored instants', t => {
+  const previous = process.env.TZ;
+  t.after(() => {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  });
+  process.env.TZ = 'America/Los_Angeles';
+  const sourceTimestamp = '2026-11-01T08:30:00.123Z';
+  const sentAt = '2026-11-01T09:30:00.456Z';
+  const memory = {
+    notes: [{ id: 'note:1', kind: 'fact', text: 'Earlier', sourceTimestamp }],
+    replies: [{ id: 'reply:1', text: 'Later', sentAt }]
+  };
+  const visible = modelMemory(memory);
+  assert.equal(visible.notes[0][2], '2026-11-01 01:30:00-07:00');
+  assert.equal(visible.replies[0][1], '2026-11-01 01:30:00-08:00');
+  const stored = JSON.parse(serializeMemoryFile(memory, false));
+  assert.equal(stored.notes[0][2], Date.parse(sourceTimestamp));
+  assert.equal(stored.replies[0][1], Date.parse(sentAt));
+});
+
 test('startup migrates idle histories once, skipping damaged files and media caches', async t => {
   const { dir, file } = await fixture(t);
   const time = '2020-01-01T00:00:00.123Z';

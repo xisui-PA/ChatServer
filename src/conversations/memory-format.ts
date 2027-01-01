@@ -1,15 +1,16 @@
 import type { ConversationMemory, MemoryUpdates } from './interface';
 import { countTokens } from '../models/tokens';
+import { localTimestamp } from '../local-time';
 import { isRecord, isString } from '../type-guards';
 
-export const MEMORY_LAYOUT = 'Memory uses UTC. notes are [id,kind,sourceTime,text] and confirmed replies are [id,sentTime,text,optional details]. Note and reply IDs are temporary. Omit them from saved text.';
+export const MEMORY_LAYOUT = 'Memory uses server-local time with UTC offsets. notes are [id,kind,sourceTime,text] and confirmed replies are [id,sentTime,text,optional details]. Note and reply IDs are temporary. Omit them from saved text.';
 
 /** Share the row layout, while keeping durable IDs and exact timestamps off the model wire. */
 function rows(memory: ConversationMemory, forModel: boolean) {
   const first = memory.replies[0]?.channel;
   const channel = first !== undefined && memory.replies.every(reply => reply.channel === first) ? first : undefined;
   const time = (iso: string) => forModel
-    ? new Date(iso).toISOString().slice(0, 19).replace('T', ' ') : Date.parse(iso);
+    ? localTimestamp(new Date(iso), 'seconds').replace('T', ' ') : Date.parse(iso);
   return {
     ...(channel === undefined ? {} : { channel }),
     notes: memory.notes.map((note, i) => [forModel ? `note:${i}` : note.id, note.kind, time(note.sourceTimestamp), note.text]),
