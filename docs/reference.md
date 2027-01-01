@@ -620,6 +620,17 @@ Describe the style, mood and instrumentation. The tool can also send `lyrics`,
 MiniMax Music 3 requires lyrics. The endpoint takes text only. ChatServer
 never uploads recordings for music generation.
 
+For an explicit singing request, the replier uses relevant traits from
+`messager.persona` to describe mood, phrasing and vocal delivery. It is
+instructed to keep private details out of the music prompt. A requested
+performance style takes priority. The music model determines the actual voice.
+
+An explicit language choice takes priority for vocals. Otherwise the replier
+keeps the language of supplied lyrics or writes new lyrics in the language of
+the request or scheduled task. For example, “唱一小段” requests a short original
+performance in Chinese, while “用英语唱一小段” asks for English vocals. The chat
+tool requires a language code with lyrics and omits both for instrumentals.
+
 Each reply allows one music submission. Set the duration to 10–60 whole seconds
 (default 60). Both the returned WAV and any converted file must fit within
 60 seconds and 25 MiB. WeChat sends the recording as a voice message without

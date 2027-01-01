@@ -10,6 +10,27 @@ export function enabledMusic(chat: ChatDefinition): MusicSpec | undefined {
     ? chat.music : undefined;
 }
 
+/** Let the replier correct missing vocal controls before submitting a music request. */
+function sungLanguage(lyrics: string | undefined, value: unknown): string | undefined {
+  if (!lyrics) {
+    if (value !== undefined && value !== null) {
+      throw new Error('Supply lyrics for singing, or set lyrics and vocalLanguage to null for an instrumental.');
+    }
+    return undefined;
+  }
+  if (typeof value === 'string' && value.length <= 32) {
+    try {
+      const { language } = new Intl.Locale(value.trim().replaceAll('_', '-'));
+      if (language && language !== 'und' && /^[a-z]{2,3}$/.test(language)) {
+        return language;
+      }
+    } catch {
+      // Report the same actionable error for malformed and missing codes.
+    }
+  }
+  throw new Error('Set vocalLanguage to the language of the supplied lyrics, e.g. zh, en or ja. Correct the arguments and try again.');
+}
+
 /** Each snapshot owns a single submission, shared across tool rounds and model retries. */
 export class GenerateMusicTool implements Tool {
   public readonly definition: ToolDefinition;
@@ -17,11 +38,11 @@ export class GenerateMusicTool implements Tool {
 
   public constructor(private readonly model: MusicModel, private readonly settings: MusicSpec) {
     const properties = {
-      prompt: { type: 'string', description: 'Musical style, mood and instrumentation. Include tempo and key when requested.' },
-      lyrics: { type: ['string', 'null'], description: 'Original or supplied lyrics for vocals. Use null for instrumental music.' },
+      prompt: { type: 'string', description: 'Musical style, mood, instrumentation and vocal delivery. Include tempo and key when requested.' },
+      lyrics: { type: ['string', 'null'], description: 'Original or supplied lyrics in the chosen vocal language. Use null for instrumental music.' },
       durationSeconds: { type: ['integer', 'null'], minimum: 10, maximum: MAX_MUSIC_DURATION_SECONDS,
         description: `Choose a duration that fits the piece, up to ${MAX_MUSIC_DURATION_SECONDS} seconds. Use a shorter duration for brief music such as a jingle. Null requests the full ${MAX_MUSIC_DURATION_SECONDS} seconds.` },
-      vocalLanguage: { type: ['string', 'null'], description: 'Vocal language code, e.g. en or zh. Use null for the default.' }
+      vocalLanguage: { type: ['string', 'null'], description: 'Main sung language code, e.g. zh, en or ja. Required with lyrics. Use null only for instrumentals.' }
     };
     this.definition = {
       name: 'music_generation', type: 'function', strict: true,
@@ -44,8 +65,7 @@ export class GenerateMusicTool implements Tool {
     const lyrics = fields.lyrics === null || fields.lyrics === undefined || fields.lyrics === ''
       ? undefined : stringArgument(fields, 'lyrics', MAX_TOOL_ARGUMENT_CHARS);
     const durationSeconds = musicDurationSeconds(fields.durationSeconds);
-    const vocalLanguage = fields.vocalLanguage === null || fields.vocalLanguage === undefined
-      ? undefined : stringArgument(fields, 'vocalLanguage', 32);
+    const vocalLanguage = sungLanguage(lyrics, fields.vocalLanguage);
     this.attempted = true;
     try {
       const audio = await this.model.generateMusic({

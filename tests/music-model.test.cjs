@@ -8,6 +8,7 @@ const { ChatServer, registerMessager, WechatMessagerAdapter } = require('../src/
 const { FilterOutcome } = require('../src/filters/interface');
 const { ModelReplier } = require('../src/repliers/model');
 const { createMusic } = require('../src/models/music-client');
+const { ModelRegistry } = require('../src/models/runtime');
 const { runTestMusic } = require('../src/models/test-music');
 const { GenerateMusicTool } = require('../src/tools/generate-music');
 const { ToolRunner } = require('../src/tools/runner');
@@ -186,6 +187,54 @@ test('replier requires explicit audio requests and chooses speech, music and a f
     } }, tools, undefined, undefined, voice);
     await replier.replyTo({ senderId: 'user', text: 'Write lyrics for a short jingle.' }, FilterOutcome.Optional);
   }
+});
+
+test('music tool accepts corrections to vocal settings before submitting a track', async () => {
+  const calls = [];
+  const tool = new GenerateMusicTool({ async generateMusic(input) { calls.push(input); return audio; } }, music);
+  const args = { prompt: 'Soft singing', lyrics: '试音' };
+  for (const vocalLanguage of [null, undefined, 'English', 'und', '???']) {
+    await assert.rejects(tool.execute({ ...args, vocalLanguage }), /vocalLanguage/);
+  }
+  await assert.rejects(tool.execute({ prompt: 'Instrumental', vocalLanguage: 'zh' }), /lyrics/);
+  assert.equal(calls.length, 0);
+  await tool.execute({ ...args, vocalLanguage: 'zh-Hans-CN' });
+  assert.equal(calls[0].vocalLanguage, 'zh');
+  assert.equal(calls[0].lyrics, args.lyrics);
+});
+
+test('singing instructions guide persona and language while mlx-serve gets only the performance details', async t => {
+  const { dir } = await fixture(t);
+  const models = await ModelRegistry.load(dir, ['chat/reply', music.model]);
+  const persona = 'You are Fern, a warm, soft-spoken friend.';
+  const tool = new GenerateMusicTool(models.getMusicModel(music.model), music);
+  const replier = new ModelReplier(models.get('chat/reply'), [tool], persona);
+  const prompt = 'Warm, soft vocals with acoustic guitar';
+  const submitted = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const body = JSON.parse(options.body);
+    if (url.endsWith('/audio/music-generations')) {
+      submitted.push(body);
+      return response();
+    }
+    if (!body.tools?.some(tool => tool.name === 'music_generation')) {
+      return Response.json({ output: [] });
+    }
+    assert.ok(body.instructions.includes(persona));
+    assert.match(body.instructions, /Use the persona to guide musical mood.*vocal delivery/);
+    assert.match(body.instructions, /Honor an explicitly requested language first.*preserve supplied lyrics.*language of the request being answered/);
+    const english = JSON.stringify(body.input).includes('用英语');
+    const args = { prompt, lyrics: english ? 'Sound check' : '试音', vocalLanguage: english ? 'en-US' : 'zh', durationSeconds: 12 };
+    return Response.json({ output: [{ ...call(), arguments: JSON.stringify(args) }] });
+  });
+  for (const text of ['唱一小段', '用英语唱一小段']) {
+    const result = await replier.replyTo({ senderId: 'user', text }, FilterOutcome.Optional);
+    assert.deepEqual(result.reply.music, audio);
+  }
+  assert.deepEqual(submitted, [
+    { model: 'track', prompt, lyrics: '试音', vocal_language: 'zh', duration_seconds: 12 },
+    { model: 'track', prompt, lyrics: 'Sound check', vocal_language: 'en', duration_seconds: 12 }
+  ]);
 });
 
 test('Responses retries preserve music and source links without duplicate submissions or byte leakage', async t => {

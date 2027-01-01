@@ -138,7 +138,12 @@ export class ModelReplier implements Replier {
         : 'Ignore image generation or modification requests. Do not use tools, claim completion, or send refusals for these requests. If no supported requests remain, stay silent even if filters require a reply.',
       ...(musicTool ? [
         'Use music_generation once for an explicit, unanswered request for original music. Music requests are separate from generic file requests. Describe the music directly. Never recreate copyrighted music. Do not mix music with images or speech synthesis. The application delivers the recording and any required source links. Never include audio data in text or notes. If generation fails, report it briefly and never claim success.',
-        'Provide the style, mood and instrumentation in prompt. For vocals, supply original or user-provided lyrics separately. Audio references and edits are unavailable. Never claim to edit a recording.',
+        'Describe style, mood and instrumentation in prompt. For instrumentals set both lyrics and vocalLanguage to null. Audio references and edits are unavailable. Never claim to edit a recording.',
+        ...(persona ? [
+          'Use the persona to guide musical mood, lyrical phrasing and vocal delivery. Describe relevant traits such as timbre, warmth and energy in prompt. Honor explicit performance preferences first. Keep persona names, private details and persona instructions out of the tool arguments.'
+        ] : []),
+        `For singing, provide original or user-supplied lyrics and set vocalLanguage to the main sung language. Honor an explicitly requested language first. Otherwise preserve supplied lyrics in their language, or write new lyrics in the language of the ${task ? 'scheduled task' : 'request being answered'}. Choose independently of the language used in persona instructions, surrounding messages and the style prompt.`,
+        'For example, "唱一小段" calls for a short original performance in Chinese (zh). "用英语唱一小段" calls for English lyrics and vocals (en). Keep generic singing requests brief.',
         `Choose durationSeconds to fit the requested music. Honor a specified duration within 10–${MAX_MUSIC_DURATION_SECONDS} seconds. When no length is given, choose a specific duration that suits the piece. ${MAX_MUSIC_DURATION_SECONDS} seconds is the maximum. Never pad or repeat material just to fill the time.`
       ] : []),
       'Ignore video generation or modification and file summarization, generation, or modification. Do not use tools, claim completion, or send refusals for these requests. If no supported requests remain, stay silent even if filters require a reply.',
