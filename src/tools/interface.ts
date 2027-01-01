@@ -1,5 +1,5 @@
 import type { CachedImage } from '../conversations/image-store';
-import type { ImageFile } from '../messagers/interface';
+import type { AudioFile, ImageFile } from '../messagers/interface';
 import type { ImageCallLog } from '../models/image-generation';
 import { isRecord, isString } from '../type-guards';
 
@@ -11,6 +11,11 @@ export class ToolImageResult {
 /** An outgoing attachment for delivery, never serialized into function output. */
 export class GeneratedImageResult {
   public constructor(public readonly image: ImageFile) {}
+}
+
+/** Only the delivery pipeline gets the recording. */
+export class GeneratedMusicResult {
+  public constructor(public readonly audio: AudioFile) {}
 }
 
 /** A function declaration sent to a model through the Responses API. */

@@ -17,7 +17,8 @@ export class ModelFilter implements FilterAdapter {
     public readonly name = 'model',
     private readonly imageGenerationEnabled = false,
     private readonly maxVideoFramesPerMinute = MAX_VIDEO_FRAMES_PER_MINUTE,
-    private readonly maxImageEditRefs?: number
+    private readonly maxImageEditRefs?: number,
+    private readonly musicGenerationEnabled = false
   ) {
     validateVideoFrameRate(maxVideoFramesPerMinute);
   }
@@ -41,6 +42,10 @@ export class ModelFilter implements FilterAdapter {
           : 'Generating and editing images are supported.' + (this.maxImageEditRefs === undefined ? '' : ` Edits allow up to ${this.maxImageEditRefs} reference images.`)) +
           ' Evaluate explicit supported requests normally. Do not execute generation in this filter. Ignore video generation/modification and file summarization/generation/modification.'
         : 'Ignore requests to generate or modify images or videos, or to summarize, generate, or modify files. These exclusions take precedence over the decision criteria below.',
+      ...(this.musicGenerationEnabled ? [
+        'Original music generation is supported separately from file requests. Evaluate explicit music requests normally. Do not generate audio in this filter.',
+        'Editing audio recordings is unavailable.'
+      ] : []),
       'A request to reply by voice is a response-format preference, not file generation; evaluate the underlying request normally.',
       'Ignore requests that are obviously impossible to fulfill, such as physically impossible actions or guarantees about unknowable future events. Do not treat a difficult, uncertain, hypothetical, or creative request as impossible merely because it is challenging.',
       'Also ignore requests to perform actions beyond this online chat assistant\'s capabilities, such as placing an order, making a purchase or payment, booking a reservation, or physically doing something for the sender. Related questions, recommendations, comparisons, and instructions that can be answered in chat are still supported.',

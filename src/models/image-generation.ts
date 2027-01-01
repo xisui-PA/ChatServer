@@ -1,4 +1,5 @@
-import { randomInt } from 'node:crypto';
+import { parseMaxEditRefs } from './media-generation';
+export { parseMaxEditRefs as parseMaxImageEditRefs, randomMediaSeed as randomImageSeed } from './media-generation';
 import { crc32, inflateSync } from 'node:zlib';
 import type { ImageGenSpec } from '../config';
 import { DEFAULT_TOKEN_USAGE_MODE, TokenUsageMode } from '../context-limits';
@@ -30,19 +31,6 @@ export function parseImageSize(value: unknown): { width: number; height: number 
     throw new Error('Image dimensions exceed 16384.');
   }
   return { width, height };
-}
-
-/** Omission leaves the number of references up to the provider. */
-export function parseMaxImageEditRefs(value: unknown): number | undefined {
-  if (value !== undefined && (!isNumber(value) || !Number.isSafeInteger(value) || value < 0)) {
-    throw new Error('maxEditRefs must be a nonnegative safe integer.');
-  }
-  return value;
-}
-
-/** Draw a fresh unsigned 32-bit seed per request, including each edit. */
-export function randomImageSeed(): number {
-  return randomInt(2 ** 32);
 }
 
 /** Validate the request preference independently of the returned image format. */
@@ -164,7 +152,7 @@ export class ImageGenerationPolicy {
     const height = parseImageDimension(settings.imageHeightLimit === undefined ? defaults.height : settings.imageHeightLimit);
     this.size = `${width}x${height}`;
     this.model = settings.imageGen?.model;
-    this.maxEditRefs = parseMaxImageEditRefs(settings.imageGen?.maxEditRefs);
+    this.maxEditRefs = parseMaxEditRefs(settings.imageGen?.maxEditRefs);
     this.preferredFormat = parsePreferredImageFormat(settings.imageGen?.preferredFormat);
     this.randomSeed = settings.imageGen?.randomSeed === true;
     this.imageConversionCmd = parseImageConversionCmd(settings.imageGen?.imageConversionCmd);

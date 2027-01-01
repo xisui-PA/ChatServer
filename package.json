@@ -26,6 +26,7 @@
     "model:test": "node --enable-source-maps dist/models/chatserver-models.js test",
     "model:test-stt": "node --enable-source-maps dist/models/chatserver-models.js test-stt",
     "model:test-tts": "node --enable-source-maps dist/models/chatserver-models.js test-tts",
+    "model:test-music": "node --enable-source-maps dist/models/chatserver-models.js test-music",
     "model:test-image-gen": "node --enable-source-maps dist/models/chatserver-models.js test-image-gen",
     "model:test-image-edit": "node --enable-source-maps dist/models/chatserver-models.js test-image-edit",
     "model:list": "node --enable-source-maps dist/models/chatserver-models.js list",

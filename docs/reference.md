@@ -7,7 +7,7 @@
 | [Configuration](#configuration) | [Chat settings](#chat-settings) · [Scheduled tasks](#scheduled-tasks) · [WeChat options](#wechat-options) · [Filters](#filters) · [Quotes](#wechat-quoted-replies) |
 | [Conversation](#persona) | [Background context](#background-context) · [Memory](#token-usage-and-conversation-memory) · [Tools](#tools) |
 | [Models](#models) | [Commands](#model-commands) · [Speech tests](#test-speech-models) · [Image tests](#test-image-models) |
-| [Media](#media) | [Images](#image-generation-and-editing) · [Voice input](#incoming-voice) · [Voice replies](#voice-replies-tts) · [Video](#incoming-videos) · [Transcription](#video-transcription) |
+| [Media](#media) | [Music](#music-generation) · [Images](#image-generation-and-editing) · [Voice input](#incoming-voice) · [Voice replies](#voice-replies-tts) · [Video](#incoming-videos) · [Transcription](#video-transcription) |
 | [Runtime](#runtime-behavior) | [Message delays](#diagnosing-delayed-wechat-messages) · [Reconnects](#reconnect-and-status) · [Development](#development) |
 
 ## Configuration
@@ -52,7 +52,7 @@ Each entry in `chats` requires `messager`. The other fields are optional.
 | `messager.persona` | Optional replier identity, tone, and conversational style |
 | `messager.mainAccount` | Optional exact sender ID allowed to query `/status` in a direct chat |
 | `messager.tasks` | Optional [scheduled prompts](#scheduled-tasks) for individual chats. Omit or use `[]` to disable. |
-| `messager.localTools` | Local tool names or `{ "type": "name" }` objects. Omit for the default tools, including `image_generation` when an image model is configured. Use `[]` to disable local tools. |
+| `messager.localTools` | Local tool names or `{ "type": "name" }` objects. Omit for the default tools, including `image_generation` and `music_generation` when their respective models are configured. Use `[]` to disable local tools. |
 | `messager.apiTools` | Hosted tool type strings or definition objects; omitted or `[]` enables none |
 | `messager.imageWidthLimit` | Maximum generated image width in pixels, defaulting to 1920 / 2560 / 3840 for low / high / xhigh |
 | `messager.imageHeightLimit` | Maximum generated image height in pixels, defaulting to 1088 / 1440 / 2160 for low / high / xhigh |
@@ -62,6 +62,10 @@ Each entry in `chats` requires `messager`. The other fields are optional.
 | `filters` | Ordered filters; omitted or `[]` skips filtering |
 | `stt` | Optional object with `type: "model"`, required `model`, and optional `audioConversionCmd`; omitted disables voice input and video transcription |
 | `tts` | Optional `{ "type": "model", "model": "provider/model-id", "options": { ... } }` for explicitly requested voice replies |
+| `music` | Optional dedicated model for the local [music_generation](#music-generation) tool. Requires `type: "model"` and a `model` reference from `models.json`. |
+| `music.maxEditRefs` | Reserved for reference audio. ChatServer accepts nonnegative integers and silently ignores this setting with mlx-serve. |
+| `music.randomSeed` | Set to `true` to send a fresh random seed for each request. Defaults to `false`, which omits `seed`. |
+| `music.audioConversionCmd` | Optional trusted command to convert the returned audio to WAV before delivery. Requires `{input}` and `{output}`. |
 | `imageGen` | Optional dedicated model for the local `image_generation` tool. Requires `type: "model"` and a `model` reference from `models.json`. Takes precedence over hosted generation. |
 | `imageGen.maxEditRefs` | Maximum number of reference images per local edit, including the image being edited. Set to `0` for generation only. Omit for no application limit. |
 | `imageGen.preferredFormat` | Optional `"png"` or `"jpeg"` preference for dedicated generation and editing. Omit to use the provider's default. |
@@ -495,6 +499,7 @@ after changing model settings.
 | `npm run model:test` | Send a test prompt to a configured model |
 | `npm run model:test-stt` | Transcribe a local audio file with a configured STT model |
 | `npm run model:test-tts` | Synthesize speech and save a WAV with the same padding as WeChat replies |
+| `npm run model:test-music` | Generate music with mlx-serve and save a WAV file locally |
 | `npm run model:test-image-gen` | Generate a test image and save it locally |
 | `npm run model:test-image-edit` | Run the generation test first, then edit that image and save both files |
 | `npm run model:remove` | Remove a model and its provider/key if no models remain |
@@ -578,6 +583,57 @@ These tests bypass messager quotas and send no chat messages. The provider may
 bill one request for generation and two for the edit test.
 
 ## Media
+
+### Music generation
+
+The chat model calls the local `music_generation` function through Responses.
+The tool sends JSON to [mlx-serve](https://mlxserve.com/api/) at
+`POST /v1/audio/music-generations` and receives a binary WAV file.
+Use `model:add` to register your music model with the provider base URL
+`http://localhost:11234/v1` (replace the host and port as needed). Use the
+model ID reported by `GET /v1/models` for the chat configuration.
+
+Add `music` beside `messager`. Keep existing messager options. If you list local
+tools explicitly, include `music_generation`. Omitting `localTools` enables the
+default tools and the configured music tool. Omit `audioConversionCmd` to send
+the original WAV.
+
+```json
+{
+  "messager": {
+    "name": "wechat",
+    "replier": "chat/your-chat-model-id",
+    "localTools": ["music_generation"]
+  },
+  "music": {
+    "type": "model",
+    "model": "mlx/your-music-model-id",
+    "maxEditRefs": 0,
+    "randomSeed": false,
+    "audioConversionCmd": "ffmpeg -y -i {input} -ac 1 -ar 24000 {output}"
+  }
+}
+```
+
+Describe the style, mood and instrumentation. The tool can also send `lyrics`,
+`duration_seconds`, `vocal_language` and `seed`. ACE-Step supports instrumentals.
+MiniMax Music 3 requires lyrics. The endpoint takes text only. ChatServer
+never uploads recordings for music generation.
+
+Each reply allows one music submission. Set the duration to 10–60 whole seconds
+(default 60). Both the returned WAV and any converted file must fit within
+60 seconds and 25 MiB. WeChat sends the recording as a voice message without
+TTS, followed by a separate text message if the provider supplied citation links.
+Text memory stores a marker for the delivered track. Allow enough time for
+model loading and generation in both the music and chat provider timeouts.
+
+Test with the model's CLI alias. The tester uses independent settings. Optional
+flags include `--lyrics`, `--vocal-language`, `--seed` or `--random-seed`, and
+`--audio-conversion-cmd`.
+
+```sh
+npm run model:test-music -- --config_dir ./chatserver-config --provider mlx --name my-music-model --prompt "Warm acoustic guitar, relaxed instrumental" --duration-seconds 30 --output ./music.wav
+```
 
 ### Image generation and editing
 
@@ -1174,7 +1230,8 @@ separate image cache and do not count toward the text memory budget.
 ### Default tools
 
 `web_search` (DuckDuckGo), `read_url`, `calculate`, `current_time`, `read_image`, and `read_video`
-are enabled by default. Models need Responses API function calling to use them.
+are enabled by default. Configuring `imageGen` or `music` also enables the
+corresponding local generation tool. Models need Responses API function calling to use them.
 Page reading supports public HTTP(S) text/HTML/JSON, not PDFs or authenticated
 pages. Set `messager.localTools` to select a subset or disable local tools.
 `messager.apiTools` separately enables provider-hosted tools; its default is empty.

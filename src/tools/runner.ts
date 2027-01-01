@@ -1,12 +1,13 @@
 import { MAX_TOOL_ARGUMENT_CHARS, MAX_TOOL_OUTPUT_CHARS } from '../limit';
-import { GeneratedImageResult, Tool, ToolExecutionContext, ToolImageResult } from './interface';
-import { ImageFile } from '../messagers/interface';
+import { GeneratedImageResult, GeneratedMusicResult, Tool, ToolExecutionContext, ToolImageResult } from './interface';
+import { AudioFile, ImageFile } from '../messagers/interface';
 import { CachedImage } from '../conversations/image-store';
 
 interface ToolExecutionResult {
   output: string;
   images: readonly CachedImage[];
   generatedImage?: ImageFile;
+  generatedMusic?: AudioFile;
 }
 
 /** Executes only the functions explicitly supplied to this replier. */
@@ -40,6 +41,9 @@ export class ToolRunner {
       const args: unknown = JSON.parse(encodedArgs);
       log?.step('arguments');
       const result = await tool.execute(args, signal, context);
+      if (result instanceof GeneratedMusicResult) {
+        return { output: JSON.stringify({ ok: true, result: 'Music generated for delivery.' }), images: [], generatedMusic: result.audio };
+      }
       if (result instanceof GeneratedImageResult) {
         log?.finish(false);
         return { output: JSON.stringify({ ok: true, result: 'Image generated for delivery.' }), images: [], generatedImage: result.image };

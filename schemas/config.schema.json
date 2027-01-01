@@ -70,7 +70,7 @@
     },
     "localToolName": {
       "type": "string",
-      "enum": ["web_search", "read_url", "calculate", "current_time", "read_image", "read_video", "image_generation"]
+      "enum": ["web_search", "read_url", "calculate", "current_time", "read_image", "read_video", "image_generation", "music_generation"]
     },
     "apiToolType": {
       "type": "string",
@@ -118,6 +118,26 @@
         }
       },
       "then": { "required": ["imageGen"] },
+      "allOf": [{
+        "if": {
+          "properties": {
+            "messager": {
+              "required": ["localTools"],
+              "properties": {
+                "localTools": {
+                  "contains": {
+                    "anyOf": [
+                      { "const": "music_generation" },
+                      { "type": "object", "required": ["type"], "properties": { "type": { "const": "music_generation" } } }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "then": { "required": ["music"] }
+      }],
       "properties": {
         "messager": {
           "$ref": "#/definitions/messager"
@@ -131,6 +151,9 @@
         "imageGen": {
           "$ref": "#/definitions/imageGen"
         },
+        "music": {
+          "$ref": "#/definitions/music"
+        },
         "filters": {
           "type": "array",
           "description": "Filters evaluated in order. Omit or use [] to delegate to the reply model without running filters.",
@@ -138,6 +161,26 @@
           "items": {
             "$ref": "#/definitions/filter"
           }
+        }
+      }
+    },
+    "music": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "model"],
+      "description": "Dedicated mlx-serve music model for the local music_generation tool.",
+      "properties": {
+        "type": { "const": "model" },
+        "model": { "$ref": "#/definitions/modelReference" },
+        "maxEditRefs": {
+          "type": "integer", "minimum": 0, "maximum": 9007199254740991,
+          "description": "Reserved for reference audio. Ignored when using mlx-serve."
+        },
+        "randomSeed": { "type": "boolean", "default": false },
+        "audioConversionCmd": {
+          "type": "string",
+          "pattern": "^(?=[\\s\\S]*\\{input\\})(?=[\\s\\S]*\\{output\\})[\\s\\S]+$",
+          "description": "Trusted conversion command for generated audio. Reads {input} and writes a WAV file to {output}."
         }
       }
     },

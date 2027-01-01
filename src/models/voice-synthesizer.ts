@@ -3,10 +3,10 @@ import { MAX_MEDIA_BYTES, MAX_VOICE_PADDING_MS, MIN_VOICE_PADDING_MS } from '../
 import { AudioFile } from '../messagers/interface';
 import { SpeechModel } from './speech-client';
 
-/** Adds actual silence to PCM/float WAV samples, independently at either end. */
-export function padVoiceAudio(audio: AudioFile): AudioFile {
+/** Validate the sample layout without changing the recording. */
+export function parseWav(audio: AudioFile, source: string) {
   const wav = Buffer.from(audio.data);
-  const invalid = () => new Error('TTS must return a valid, uncompressed PCM or float WAV file for voice padding.');
+  const invalid = () => new Error(`${source} must return a valid, uncompressed PCM or float WAV file.`);
   if (wav.length < 44 || wav.length > MAX_MEDIA_BYTES || wav.toString('ascii', 0, 4) !== 'RIFF' ||
     wav.toString('ascii', 8, 12) !== 'WAVE') {
     throw invalid();
@@ -51,6 +51,12 @@ export function padVoiceAudio(audio: AudioFile): AudioFile {
     !(encoding === 1 && [8, 16, 24, 32].includes(bits) || encoding === 3 && [32, 64].includes(bits))) {
     throw invalid();
   }
+  return { format, samples, encoding, bits, frameBytes, sampleRate };
+}
+
+/** Adds actual silence to PCM/float WAV samples, independently at either end. */
+export function padVoiceAudio(audio: AudioFile): AudioFile {
+  const { format, samples, encoding, bits, frameBytes, sampleRate } = parseWav(audio, 'TTS');
   const leadingMs = randomInt(MIN_VOICE_PADDING_MS, MAX_VOICE_PADDING_MS + 1);
   const trailingMs = randomInt(MIN_VOICE_PADDING_MS, MAX_VOICE_PADDING_MS + 1);
   const leadingBytes = Math.round(sampleRate * leadingMs / 1000) * frameBytes;

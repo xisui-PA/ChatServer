@@ -9,7 +9,8 @@ import { parseModelReference } from './models/reference';
 import { parseLocalTools } from './tools/registry';
 import { ApiToolDefinition, ApiToolSpec, LocalToolSpec } from './tools/interface';
 import { parseApiTools } from './tools/api';
-import { parseImageConversionCmd, parseImageDimension, parseMaxImageEditRefs, parsePreferredImageFormat } from './models/image-generation';
+import { parseImageConversionCmd, parseImageDimension, parsePreferredImageFormat } from './models/image-generation';
+import { parseMaxEditRefs } from './models/media-generation';
 import { parseImageGenLimits } from './models/image-generation-quota';
 import { isBoolean, isNumber, isRecord, isString } from './type-guards';
 
@@ -85,6 +86,15 @@ export interface TtsSpec {
   options?: Readonly<Record<string, unknown>>;
 }
 
+/** Dedicated mlx-serve model for the local music_generation tool. */
+export interface MusicSpec {
+  type: 'model';
+  model: string;
+  maxEditRefs?: number;
+  randomSeed?: boolean;
+  audioConversionCmd?: string;
+}
+
 /** Dedicated Images API model for the local image_generation tool. */
 export interface ImageGenSpec {
   type: 'model';
@@ -111,6 +121,7 @@ export interface ChatDefinition {
   tts?: TtsSpec;
   /** Optional dedicated image model, independent of the chat provider. */
   imageGen?: ImageGenSpec;
+  music?: MusicSpec;
   /** Filters deciding whether a message should be replied to. */
   filters: readonly FilterSpec[];
 }
@@ -419,6 +430,13 @@ function parseFilterSpec(value: unknown, where: string): FilterSpec {
   return filter;
 }
 
+function parseAudioConversionCmd(cmd: unknown, where: string): string | undefined {
+  if (cmd !== undefined && (!isString(cmd) || !cmd.includes('{input}') || !cmd.includes('{output}'))) {
+    throw new ConfigError(`${where}.audioConversionCmd must be a nonempty command containing {input} and {output}.`);
+  }
+  return cmd?.trim();
+}
+
 /** Validates the STT implementation, required model, and optional conversion command. */
 function parseSttSpec(value: unknown, where: string): SttSpec {
   if (!isRecord(value)) {
@@ -429,11 +447,7 @@ function parseSttSpec(value: unknown, where: string): SttSpec {
     throw new ConfigError(`${where}.type must be "model".`);
   }
   const model = modelReference(value.model, `${where}.model`);
-  if (value.audioConversionCmd !== undefined && (!isString(value.audioConversionCmd) ||
-    !value.audioConversionCmd.trim() || !value.audioConversionCmd.includes('{input}') || !value.audioConversionCmd.includes('{output}'))) {
-    throw new ConfigError(`${where}.audioConversionCmd must be a nonempty command containing {input} and {output}.`);
-  }
-  return { type: 'model', model, audioConversionCmd: (value.audioConversionCmd as string | undefined)?.trim() };
+  return { type: 'model', model, audioConversionCmd: parseAudioConversionCmd(value.audioConversionCmd, where) };
 }
 
 /** Keeps application-controlled speech fields out of provider-specific options. */
@@ -455,6 +469,26 @@ function parseTtsSpec(value: unknown, where: string): TtsSpec {
   return { type: 'model', model, options };
 }
 
+function parseMusicSpec(value: unknown, where: string): MusicSpec {
+  if (!isRecord(value) || value.type !== 'model') {
+    throw new ConfigError(`${where} must be an object with type "model".`);
+  }
+  warnUnknownKeys(value, ['type', 'model', 'maxEditRefs', 'randomSeed', 'audioConversionCmd'], where);
+  const model = modelReference(value.model, `${where}.model`);
+  if (value.randomSeed !== undefined && !isBoolean(value.randomSeed)) {
+    throw new ConfigError(`${where}.randomSeed must be a boolean.`);
+  }
+  const audioConversionCmd = parseAudioConversionCmd(value.audioConversionCmd, where);
+  try {
+    return {
+      type: 'model', model, randomSeed: value.randomSeed ?? false,
+      maxEditRefs: parseMaxEditRefs(value.maxEditRefs), audioConversionCmd
+    };
+  } catch (error) {
+    throw new ConfigError(`${where}.${(error as Error).message}`);
+  }
+}
+
 /** Validate the dedicated image model separately from shared messager limits. */
 function parseImageGenSpec(value: unknown, where: string): ImageGenSpec {
   if (!isRecord(value) || value.type !== 'model') {
@@ -469,7 +503,7 @@ function parseImageGenSpec(value: unknown, where: string): ImageGenSpec {
     return {
       type: 'model', model,
       randomSeed: value.randomSeed ?? false,
-      maxEditRefs: parseMaxImageEditRefs(value.maxEditRefs),
+      maxEditRefs: parseMaxEditRefs(value.maxEditRefs),
       preferredFormat: parsePreferredImageFormat(value.preferredFormat),
       imageConversionCmd: parseImageConversionCmd(value.imageConversionCmd)
     };
@@ -488,7 +522,7 @@ function parseChat(value: unknown, index: number, limits: ContextLimits): ChatDe
     throw new ConfigError(`${where} must be an object.`);
   }
 
-  warnUnknownKeys(value, ['messager', 'filters', 'stt', 'tts', 'imageGen'], where);
+  warnUnknownKeys(value, ['messager', 'filters', 'stt', 'tts', 'imageGen', 'music'], where);
 
   const messager = parseMessagerSpec(value.messager, `${where}.messager`, limits);
 
@@ -507,7 +541,11 @@ function parseChat(value: unknown, index: number, limits: ContextLimits): ChatDe
   if (!imageGen && messager.localTools?.includes('image_generation')) {
     throw new ConfigError(`${where}.imageGen is required for the local image_generation tool.`);
   }
-  return { messager, filters, stt, tts, imageGen };
+  const music = value.music === undefined ? undefined : parseMusicSpec(value.music, `${where}.music`);
+  if (!music && messager.localTools?.includes('music_generation')) {
+    throw new ConfigError(`${where}.music is required for the local music_generation tool.`);
+  }
+  return { messager, filters, stt, tts, imageGen, music };
 }
 
 /**

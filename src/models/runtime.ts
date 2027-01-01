@@ -15,6 +15,7 @@ import { AudioFile, ImageFile } from '../messagers/interface';
 import { createTranscription, createTranscriptionResult, TranscriptionModel, TranscriptionResult } from './transcriptions-client';
 import { createSpeech, SpeechModel } from './speech-client';
 import { generatedImages, ImageCallLog, ImageGenerationPolicy } from './image-generation';
+import { createMusic, MusicInput, MusicModel } from './music-client';
 import { createImage, ImageInput, ImageModel } from './images-client';
 import { isObject, isRecord, isString } from '../type-guards';
 
@@ -24,7 +25,8 @@ export interface GenerationOptions {
   apiTools?: readonly ApiToolSpec[];
   /** Delivers final-response citations without mixing metadata into model text. */
   onCitations?: (citations: readonly ResponseCitation[]) => void;
-  /** Receives completed images only after the entire generation succeeds. */
+  /** Publish completed attachments only after the entire generation succeeds. */
+  onMusic?: (music: AudioFile) => void;
   onImages?: (images: readonly ImageFile[]) => void;
   /** Persists validated artifacts immediately, before further model work or formatting repair. */
   onGeneratedImages?: (images: readonly ImageFile[]) => Promise<void>;
@@ -32,8 +34,9 @@ export interface GenerationOptions {
   reasoningEffort?: ResponseRequest['reasoningEffort'];
 }
 
-/** Completed artifacts survive complete-generation retries without another image charge. */
-interface GeneratedImageState {
+/** Completed artifacts survive complete-generation retries without another media charge. */
+interface GeneratedMediaState {
+  music?: { audio: AudioFile; citations: Map<string, ResponseCitation> };
   images: ImageFile[];
   output: ResponseItem[];
   localCalls: number;
@@ -52,12 +55,16 @@ export interface TextModel {
 }
 
 /** A model bound to its provider endpoint and credential. */
-class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, ImageModel {
+class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, ImageModel, MusicModel {
   public constructor(
     private readonly endpoint: ModelEndpoint & { timeoutMs: number },
     public readonly supportsImageToolResults = false,
     private readonly limits = LOW_CONTEXT
   ) {}
+
+  public generateMusic(input: MusicInput, signal?: AbortSignal): Promise<AudioFile> {
+    return createMusic({ ...input, ...this.endpoint, signal });
+  }
 
   public generateImage(input: ImageInput, signal?: AbortSignal): Promise<ImageFile> {
     return createImage({ ...input, ...this.endpoint, signal });
@@ -86,7 +93,7 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, Image
     const imageGeneration = options.imageGeneration ?? new ImageGenerationPolicy({}, configured, this.limits.mode);
     const apiTools = imageGeneration.tools(configured);
     assertInputBudget(input, instructions, [...localTools.map((tool) => tool.definition), ...apiTools], this.limits.modelInputTokens);
-    const generated: GeneratedImageState = { images: [], output: [], localCalls: 0 };
+    const generated: GeneratedMediaState = { images: [], output: [], localCalls: 0 };
     const generation = { ...options, localTools, apiTools, imageGeneration, generated };
     const result = await withModelRetries(() => this.generateOnce(input, instructions, signal, generation), signal);
     if (imageGeneration.enabled && imageGeneration.model && generated.localCalls === 0) {
@@ -94,6 +101,9 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, Image
     }
     options.onCitations?.(result.citations);
     options.onImages?.(result.images ?? []);
+    if (generated.music) {
+      options.onMusic?.(generated.music.audio);
+    }
     return result.outputText;
   }
 
@@ -102,7 +112,7 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, Image
     input: string | readonly ResponseItem[],
     instructions: string,
     signal: AbortSignal | undefined,
-    options: Omit<GenerationOptions, 'apiTools'> & { apiTools: readonly ApiToolDefinition[]; generated: GeneratedImageState }
+    options: Omit<GenerationOptions, 'apiTools'> & { apiTools: readonly ApiToolDefinition[]; generated: GeneratedMediaState }
   ): Promise<ResponseResult & { images?: readonly ImageFile[] }> {
     const localTools = options.localTools ?? [];
     const apiTools = options.apiTools ?? [];
@@ -146,7 +156,7 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, Image
     signal: AbortSignal,
     reasoningEffort: ResponseRequest['reasoningEffort'],
     imageGeneration: ImageGenerationPolicy | undefined,
-    generated: GeneratedImageState,
+    generated: GeneratedMediaState,
     onGeneratedImages?: GenerationOptions['onGeneratedImages']
   ): Promise<ResponseResult & { images: readonly ImageFile[] }> {
     const runner = new ToolRunner(localTools, this.limits.maxToolOutputChars);
@@ -155,8 +165,9 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, Image
     const localDefinitions = localTools.map((tool) => tool.definition);
     const allDefinitions = [...localDefinitions, ...apiTools];
     const otherDefinitions = allDefinitions.filter(tool => tool.type !== 'image_generation' &&
-      !(tool.type === 'function' && tool.name === 'image_generation'));
-    const citations = new Map<string, ResponseCitation>();
+      !(tool.type === 'function' && (tool.name === 'image_generation' || tool.name === 'music_generation')));
+    // A retry that reuses a track must also keep the sources used to create it.
+    const citations = generated.music?.citations ?? new Map<string, ResponseCitation>();
     const images = generated.images;
     let usedCalls = 0;
     let usedApiCalls = 0;
@@ -165,9 +176,10 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, Image
     for (let round = 0; round <= MAX_MODEL_TOOL_CALLS; round += 1) {
       signal.throwIfAborted();
       // Completion must survive both history pruning and whole-generation retries.
-      const instructions = images.length === 0 ? baseInstructions : baseInstructions +
-        '\nImage already generated for delivery. Do not regenerate or report it unavailable.';
-      const definitions = images.length === 0 ? allDefinitions : otherDefinitions;
+      const completedMedia = generated.music ? 'Music' : images.length ? 'Image' : undefined;
+      const instructions = completedMedia ? baseInstructions +
+        `\n${completedMedia} already generated for delivery. Do not regenerate or report it unavailable.` : baseInstructions;
+      const definitions = completedMedia ? otherDefinitions : allDefinitions;
       let history: readonly ResponseItem[] = [...initial, ...turns.flat()];
       let inputTokens = modelInputTokens(history, instructions, definitions);
       // Remove entire completed rounds, keeping calls paired with their results.
@@ -178,8 +190,8 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, Image
       }
       if (inputTokens > this.limits.modelInputTokens) {
         turns.length = 0;
-        history = [...initial, { role: 'user', content: images.length > 0
-          ? 'Tool history exceeded the input budget. Answer using the conversation and the completed image generation.'
+        history = [...initial, { role: 'user', content: completedMedia
+          ? `Tool history exceeded the input budget. Answer using the conversation and the completed ${completedMedia.toLowerCase()} generation.`
           : 'Tool history exceeded the input budget. Answer from the conversation and report that the tool results could not be retained.' }];
         usedCalls = MAX_MODEL_TOOL_CALLS;
         usedApiCalls = MAX_MODEL_TOOL_CALLS;
@@ -263,7 +275,7 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, Image
       }
       const calls = output.filter((item) => item.type === 'function_call');
       if (calls.length === 0) {
-        if (!result.outputText && images.length === 0) {
+        if (!result.outputText && images.length === 0 && !generated.music) {
           throw new Error('Model returned neither tool calls nor final text.');
         }
         return { ...result, citations: [...citations.values()], images };
@@ -293,12 +305,20 @@ class ProviderModel implements TextModel, TranscriptionModel, SpeechModel, Image
           imageCall.step('tool-budget');
           imageCall.finish(true);
         }
-        const toolOutput = usedCalls < MAX_MODEL_TOOL_CALLS
-          ? await runner.execute(call.name, call.arguments, signal, {
-            imageCall, resultTokenBudget, imageTokenBudget: Math.max(0, resultTokenBudget - this.limits.toolResultTokens)
-          })
-          : { output: JSON.stringify({ ok: false, error: 'Tool budget exhausted; answer using existing results.' }), images: [] };
+        // Several functions may be requested before the next round can hide media tools.
+        const conflict = (call.name === 'music_generation' && images.length > 0) ||
+          (call.name === 'image_generation' && generated.music);
+        const toolOutput = conflict
+          ? { output: JSON.stringify({ ok: false, error: 'A different media attachment was already generated.' }), images: [] }
+          : usedCalls < MAX_MODEL_TOOL_CALLS
+            ? await runner.execute(call.name, call.arguments, signal, {
+              imageCall, resultTokenBudget, imageTokenBudget: Math.max(0, resultTokenBudget - this.limits.toolResultTokens)
+            })
+            : { output: JSON.stringify({ ok: false, error: 'Tool budget exhausted; answer using existing results.' }), images: [] };
         usedCalls += 1;
+        if (toolOutput.generatedMusic) {
+          generated.music = { audio: toolOutput.generatedMusic, citations };
+        }
         if (toolOutput.generatedImage) {
           images.push(toolOutput.generatedImage);
           await onGeneratedImages?.([toolOutput.generatedImage]);
@@ -373,6 +393,14 @@ export class ModelRegistry {
     const model = this.models.get(reference);
     if (model === undefined) {
       throw new Error(`Model "${reference}" has not been loaded.`);
+    }
+    return model;
+  }
+
+  public getMusicModel(reference: string): MusicModel {
+    const model = this.models.get(reference);
+    if (!model) {
+      throw new Error(`Music model "${reference}" has not been loaded.`);
     }
     return model;
   }

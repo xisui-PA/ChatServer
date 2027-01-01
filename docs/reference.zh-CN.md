@@ -7,7 +7,7 @@
 | [配置](#配置) | [会话设置](#会话设置) · [定时任务](#定时任务) · [微信选项](#微信选项) · [过滤器](#过滤器) · [引用回复](#微信引用回复) |
 | [对话](#角色设定) | [背景信息](#背景信息) · [会话记忆](#用量与会话记忆) · [工具](#工具) |
 | [模型](#模型) | [管理命令](#模型管理命令) · [语音测试](#测试语音模型) · [图像测试](#测试图像模型) |
-| [多媒体消息](#多媒体消息) | [图片](#生成和编辑图片) · [语音输入](#接收语音) · [语音回复](#语音回复) · [视频](#接收视频) · [视频转写](#视频转写) |
+| [多媒体消息](#多媒体消息) | [音乐](#生成音乐) · [图片](#生成和编辑图片) · [语音输入](#接收语音) · [语音回复](#语音回复) · [视频](#接收视频) · [视频转写](#视频转写) |
 | [运行机制](#运行机制) | [排查消息延迟](#排查消息延迟) · [断线重连](#断线重连与状态查询) · [开发](#开发) |
 
 ## 配置
@@ -32,7 +32,7 @@ npm start -- --config_dir ./chatserver-config --print-config
 
 ### 会话设置
 
-`chats` 数组的每一项都需要 `messager`。同一项中的 `filters`、`stt`、`tts` 和 `imageGen` 均可选。
+`chats` 数组的每一项都需要 `messager`。同一项中的 `filters`、`stt`、`tts`、`music` 和 `imageGen` 均可选。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -50,6 +50,10 @@ npm start -- --config_dir ./chatserver-config --print-config
 | `filters` | 按顺序执行的过滤器。省略或填 `[]` 时跳过过滤。 |
 | `stt` | 语音识别和视频转写。需要 `type: "model"` 和 `model`，可选 `audioConversionCmd`。 |
 | `tts` | 语音合成。需要 `type: "model"` 和 `model`，可在 `options` 中指定音色等参数。 |
+| `music` | 本地 [music_generation](#生成音乐) 工具调用的专用音乐模型。需要 `type: "model"` 和 `model`。 |
+| `music.maxEditRefs` | 预留的参考音频数量限制，可设为非负整数。使用 mlx-serve 时，ChatServer 会忽略此设置，不发出警告。 |
+| `music.randomSeed` | 设为 `true` 时每次请求都发送独立的随机种子，默认不发送。 |
+| `music.audioConversionCmd` | 发送前将返回的音频转换为 WAV 的可选本地命令。仅使用可信命令，须包含 `{input}` 和 `{output}`。 |
 | `imageGen` | 本地 `image_generation` 工具调用的专用图像模型。需要 `type: "model"` 和 `model`，优先于托管生图工具。 |
 | `imageGen.maxEditRefs` | 每次编辑可用的参考图总数，包含被编辑的原图。设为 0 时只允许生成，省略时遵循服务商限制。 |
 | `imageGen.preferredFormat` | 可选 `"png"` 或 `"jpeg"`，省略时由服务商决定。 |
@@ -271,6 +275,7 @@ ChatServer 将[被引用的消息](https://thisnick.github.io/agent-wechat/how-i
 | `npm run model:test` | 发送测试提示词。 |
 | `npm run model:test-stt` | 转写本地音频文件。 |
 | `npm run model:test-tts` | 合成 WAV 文件，使用与微信回复相同的首尾静音。 |
+| `npm run model:test-music` | 使用 mlx-serve 生成音乐并将 WAV 文件保存到本地。 |
 | `npm run model:test-image-gen` | 生成图片并保存到本地。 |
 | `npm run model:test-image-edit` | 先生成再编辑，保存两张图片。 |
 | `npm run model:remove` | 删除模型。删除某服务商的最后一个模型时同时移除服务商和密钥。 |
@@ -316,6 +321,39 @@ npm run model:test-image-edit -- --config_dir ./chatserver-config --provider art
 测试命令会根据实际格式调整扩展名并打印路径。`--force` 只覆盖原路径，不覆盖因调整扩展名产生的新路径。可用 `--timeout` 指定单次请求超时毫秒数。测试不会占用会话生图额度或发送微信消息。服务商可能对生成测试计费一次、对编辑测试计费两次。
 
 ## 多媒体消息
+
+### 生成音乐
+
+聊天模型通过 Responses API 调用本地函数 `music_generation`。工具向 [mlx-serve](https://mlxserve.com/api/) 的 `POST /v1/audio/music-generations` 接口发送 JSON 请求并接收二进制 WAV 文件。使用 `model:add` 注册音乐模型，服务商的基础地址可填 `http://localhost:11234/v1`，按需替换主机和端口。聊天配置中使用 `GET /v1/models` 返回的模型 ID。
+
+在对应的 `chats` 条目中添加与 `messager` 同级的 `music`，保留已有的消息设置。显式指定 `localTools` 时须加入 `music_generation`，省略时默认启用已配置的音乐工具。省略 `audioConversionCmd` 时直接发送原始 WAV。
+
+```json
+{
+  "messager": {
+    "name": "wechat",
+    "replier": "chat/your-chat-model-id",
+    "localTools": ["music_generation"]
+  },
+  "music": {
+    "type": "model",
+    "model": "mlx/your-music-model-id",
+    "maxEditRefs": 0,
+    "randomSeed": false,
+    "audioConversionCmd": "ffmpeg -y -i {input} -ac 1 -ar 24000 {output}"
+  }
+}
+```
+
+可以描述风格、氛围和乐器。工具还可发送 `lyrics`、`duration_seconds`、`vocal_language` 和 `seed`。ACE-Step 支持纯音乐，MiniMax Music 3 要求提供歌词。音乐接口仅接受文字输入，ChatServer 不会上传录音用于音乐生成。
+
+每条回复最多发起一次音乐请求。时长可设为 10 至 60 秒的整数，默认 60 秒。原始 WAV 和转换后的文件均不得超过 60 秒和 25 MiB。微信以语音消息发送音乐，无需 TTS。若服务商提供引用链接，微信会在音乐之后另发一条文字消息。文字记忆中仅记录已发送音乐的标记。请为聊天和音乐服务商都预留足够的模型加载与生成时间。
+
+测试命令使用模型的命令行别名，参数独立于聊天配置。可选参数包括 `--lyrics`、`--vocal-language`、`--seed` 或 `--random-seed`，以及 `--audio-conversion-cmd`。
+
+```sh
+npm run model:test-music -- --config_dir ./chatserver-config --provider mlx --name my-music-model --prompt "Warm acoustic guitar, relaxed instrumental" --duration-seconds 30 --output ./music.wav
+```
 
 ### 生成和编辑图片
 
@@ -576,7 +614,7 @@ ChatServer 校验实际格式、文件大小、尺寸和数据完整性。JPEG �
 
 ### 默认工具
 
-默认启用 `web_search`（DuckDuckGo）、`read_url`、`calculate`、`current_time`、`read_image` 和 `read_video`。配置专用图片模型后还会默认启用 `image_generation`。模型须支持 Responses API 函数调用。网页阅读支持公开 HTTP(S) 文本、HTML 和 JSON，不支持 PDF 和需登录的页面。托管工具默认关闭。
+默认启用 `web_search`（DuckDuckGo）、`read_url`、`calculate`、`current_time`、`read_image` 和 `read_video`。配置专用图片或音乐模型后还会默认启用对应的 `image_generation` 或 `music_generation`。模型须支持 Responses API 函数调用。网页阅读支持公开 HTTP(S) 文本、HTML 和 JSON，不支持 PDF 和需登录的页面。托管工具默认关闭。
 
 ### 账号隔离
 

@@ -25,6 +25,7 @@ import { ModelReplier } from './repliers/model';
 import { ModelRegistry } from './models/runtime';
 import { withImageEditAccess } from './models/conversation-input';
 import { createTools } from './tools/registry';
+import { enabledMusic, GenerateMusicTool } from './tools/generate-music';
 import { GenerateImageTool } from './tools/generate-image';
 import { ConversationMemoryStore, MemoryCompactor } from './conversations/memory-store';
 import { summaryInstructions } from './conversations/memory-budget';
@@ -317,7 +318,9 @@ export class ChatServer {
         ? new GenerateImageTool(models.getImageModel(imageGeneration.model), imageGeneration) : undefined;
       const selected = definition.messager.localTools?.filter(tool =>
         imageGeneration.enabled || (isString(tool) ? tool : tool.type) !== 'image_generation');
-      const localTools = createTools(selected, this.limits, imageTool);
+      const music = enabledMusic(definition);
+      const musicTool = music && new GenerateMusicTool(models.getMusicModel(music.model), music);
+      const localTools = createTools(selected, this.limits, imageTool, musicTool);
       const speech = definition.stt === undefined ? undefined : {
         ...definition.stt, transcriber: models.getTranscriber(definition.stt.model)
       };
@@ -354,6 +357,7 @@ export class ChatServer {
             messagerType: definition.messager.name,
             model: spec.model === undefined ? undefined : models.get(spec.model),
             modelReference: spec.model,
+            musicGenerationEnabled: music !== undefined,
             imageGenerationEnabled: imageGeneration.enabled,
             maxImageEditRefs: imageGeneration.maxEditRefs,
             maxVideoFramesPerMinute: spec.maxVideoFramesPerMinute,
@@ -376,6 +380,7 @@ export class ChatServer {
       await this.videos.start();
       const references = this.options.chats.flatMap((chat) => [
         typeof chat.messager.replier === 'string' ? chat.messager.replier : chat.messager.replier.model,
+        ...(chat.music && enabledMusic(chat) ? [chat.music.model] : []),
         ...(chat.imageGen && supportsImageGeneration({ ...chat.messager, imageGen: chat.imageGen }) ? [chat.imageGen.model] : []),
         ...(chat.stt === undefined ? [] : [chat.stt.model]),
         ...(chat.tts === undefined ? [] : [chat.tts.model]),

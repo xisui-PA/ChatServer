@@ -282,7 +282,7 @@ export class ConversationMemoryStore {
       const memory = prune(await this.read(filePath), now, expiring, expiring ? tokenLimit : undefined);
       const sent: SentReply = {
         id: `reply:${randomBytes(9).toString('base64url')}`,
-        text: reply.images?.length ? `[Generated ${reply.images.length} image(s)]${reply.text ? ` ${reply.text}` : ''}` : reply.text,
+        text: reply.music ? '[Generated music]' : reply.images?.length ? `[Generated ${reply.images.length} image(s)]${reply.text ? ` ${reply.text}` : ''}` : reply.text,
         ...(reply.imageIds !== undefined ? { imageIds: imageIds(reply.imageIds) } : {}),
         sentAt: new Date(now).toISOString(),
         ...(expiring ? { expiresAt: new Date(now + MEMORY_RETENTION_MS).toISOString() } : {}),

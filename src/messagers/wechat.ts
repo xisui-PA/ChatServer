@@ -665,6 +665,24 @@ export class WechatMessagerAdapter implements MessagerAdapter {
       }
       // Validate every attachment before uploading or sending any part of the reply.
       const images = (reply.images ?? []).map((image) => this.validateImage(image));
+      if (reply.music) {
+        if (images.length || reply.voice || reply.audio) {
+          throw new Error('Music must be delivered on its own.');
+        }
+        beforeSend?.();
+        await this.sendMedia(message, account, accountPath, destination, 'voice', this.validateVoice(reply.music), signal, beforeSend);
+        // The recording is confirmed. A failed follow-up must not requeue its generation.
+        if (reply.text.trim()) {
+          try {
+            await this.sendText(message, account, accountPath, destination, reply.text, undefined, signal);
+          } catch (error) {
+            this.trace?.('wechat music delivered, citation delivery failed');
+            console.warn('[wechat] failed to send music citations after confirmed audio delivery:',
+              error instanceof Error ? error.message : error);
+          }
+        }
+        return;
+      }
       if (images.length > 0 && (reply.voice || reply.audio !== undefined)) {
         throw new Error('WeChat image replies cannot also contain voice audio.');
       }

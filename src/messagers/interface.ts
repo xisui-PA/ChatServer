@@ -155,6 +155,8 @@ export interface OutgoingMessage {
   voice?: boolean;
   /** Synthesized and padded speech, attached by the server before delivery. */
   audio?: AudioFile;
+  /** Generated recording sent as audio without speech synthesis. */
+  music?: AudioFile;
   /** Provider-generated images to deliver with the optional text caption. */
   images?: readonly ImageFile[];
   /** Cache IDs assigned by the server, retained in confirmed reply memory. */

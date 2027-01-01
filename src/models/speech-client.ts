@@ -14,6 +14,37 @@ interface SpeechRequest extends ModelEndpoint {
   signal?: AbortSignal;
 }
 
+/** Read a bounded binary audio response, including servers that omit Content-Length. */
+export async function readAudioResponse(response: Response, kind: 'Speech' | 'Music'): Promise<AudioFile> {
+  if (Number(response.headers.get('content-length')) > MAX_MEDIA_BYTES || response.body === null) {
+    await response.body?.cancel();
+    throw new ResponsesApiError(`${kind} response is missing or exceeds the audio size limit.`, response.status);
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        break;
+      }
+      size += chunk.value.byteLength;
+      if (size > MAX_MEDIA_BYTES) {
+        await reader.cancel();
+        throw new ResponsesApiError(`${kind} response exceeds the audio size limit.`, response.status);
+      }
+      chunks.push(chunk.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (!size) {
+    throw new ResponsesApiError(`${kind} model returned empty audio.`, response.status);
+  }
+  return { data: Buffer.concat(chunks), filename: kind === 'Music' ? 'music.wav' : 'reply.wav', mimeType: 'audio/wav' };
+}
+
 /** Requests bounded WAV audio from an OpenAI-compatible audio/speech endpoint. */
 export async function createSpeech(request: SpeechRequest): Promise<AudioFile> {
   request.signal?.throwIfAborted();
@@ -40,33 +71,7 @@ export async function createSpeech(request: SpeechRequest): Promise<AudioFile> {
       await response.body?.cancel();
       throw new ResponsesApiError(`Speech request to ${url} failed with HTTP ${response.status}.`, response.status);
     }
-    if (Number(response.headers.get('content-length')) > MAX_MEDIA_BYTES || response.body === null) {
-      await response.body?.cancel();
-      throw new ResponsesApiError('Speech response is missing or exceeds the audio size limit.', response.status);
-    }
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    try {
-      while (true) {
-        const chunk = await reader.read();
-        if (chunk.done) {
-          break;
-        }
-        size += chunk.value.byteLength;
-        if (size > MAX_MEDIA_BYTES) {
-          await reader.cancel();
-          throw new ResponsesApiError('Speech response exceeds the audio size limit.', response.status);
-        }
-        chunks.push(chunk.value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    if (!size) {
-      throw new ResponsesApiError('Speech model returned empty audio.', response.status);
-    }
-    return { data: Buffer.concat(chunks), filename: 'reply.wav', mimeType: 'audio/wav' };
+    return await readAudioResponse(response, 'Speech');
   } catch (error) {
     request.signal?.throwIfAborted();
     if (error instanceof ResponsesApiError) {

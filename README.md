@@ -33,6 +33,7 @@ It uses outbound connections only, so ChatServer needs no listening port.
 | [Choose when to reply](docs/reference.md#filters) | Limit the bot to specific chats, ignore senders, or let a model decide which messages need an answer. |
 | [Personalize conversations](docs/reference.md#persona) | Set a tone, add background about people and groups, and choose how long to keep [memory](docs/reference.md#token-usage-and-conversation-memory). |
 | [Work with media](docs/reference.md#media) | Inspect photos, sample video frames, transcribe speech, or send a voice reply on request. |
+| [Generate music](docs/reference.md#music-generation) | Configure and test an mlx-serve music model. |
 | [Generate and edit images](docs/reference.md#image-generation-and-editing) | Use a dedicated image model or a hosted tool, with a daily or weekly allowance. |
 | [Connect tools](docs/reference.md#tools) | Enable web search, page reading, calculations, time lookups, or tools hosted by your provider. |
 

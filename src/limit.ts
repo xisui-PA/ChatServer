@@ -90,6 +90,8 @@ export const MAX_PNG_SCANLINE_BYTES = 128 * 1_024 * 1_024;
 export const MAX_ENCODED_IMAGE_BYTES = 4 * Math.ceil(MAX_IMAGE_BYTES / 3);
 /** Shared byte cap for a video playback copy, audio recording, or converted audio file. */
 export const MAX_MEDIA_BYTES = 25 * 1_024 * 1_024;
+/** Upper bound on both requested and delivered music duration. */
+export const MAX_MUSIC_DURATION_SECONDS = 60;
 /** Maximum base64 characters encoding allowed audio/video media. */
 export const MAX_ENCODED_MEDIA_BYTES = 4 * Math.ceil(MAX_MEDIA_BYTES / 3);
 /** Maximum images attached to a single model snapshot. */

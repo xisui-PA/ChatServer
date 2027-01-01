@@ -29,6 +29,7 @@ ChatServer 旨在通过适配器将任意聊天应用接入大语言模型（LLM
 | [控制回复时机](docs/reference.zh-CN.md#过滤器) | 指定要监听的会话、忽略特定发言人，或让模型判断哪些消息需要回复。 |
 | [定制回复风格](docs/reference.zh-CN.md#角色设定) | 设置语气，补充好友和群聊的背景信息，选择[记忆保留方式](docs/reference.zh-CN.md#用量与会话记忆)。 |
 | [处理多媒体消息](docs/reference.zh-CN.md#多媒体消息) | 查看图片、抽取视频帧、转写语音，或按对方要求发送语音回复。 |
+| [生成音乐](docs/reference.zh-CN.md#生成音乐) | 配置并测试 mlx-serve 音乐模型。 |
 | [生成和编辑图片](docs/reference.zh-CN.md#生成和编辑图片) | 选用专门的图像模型或服务商托管的工具，设置每日或每周额度。 |
 | [调用工具](docs/reference.zh-CN.md#工具) | 启用网页搜索、网页阅读、计算、时间查询或服务商托管的工具。 |
 
